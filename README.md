@@ -135,6 +135,44 @@ generated transport diagnostics; it does not filter successful server content,
 structured server errors or independently emitted SDK/server logs. Hosts should
 pass credentials in headers or environment values, not in endpoint URLs.
 
+## Using Skills from a configured MCP connection (local draft)
+
+Configure the server **once**, in the usual host-owned MCP configuration. On
+Core hosts with contributor support, tool-mcp offers `io.modelcontextprotocol/skills`
+during ordinary negotiation with eligible servers. It does **not** list skills,
+fetch files, or open a second connection at mount. To restrict only Skills,
+set `skills_servers: [docs]` in the **tool-mcp module config**. Omit it for all
+eligible connections, or use `skills_servers: []` for none. The list narrows
+existing admission: it cannot enable a project file or a disconnected server.
+Other tools, resources and prompts keep their existing admission and discovery.
+
+For a compatible consumer, `await coordinator.collect_contributions("mcp.skills.providers")`
+returns live providers. A provider's `servers()` returns host-assigned labels;
+`bind(label)` returns the **same object** while that session and its authority
+remain current. On this object, `await list_page(cursor=None)`, `await get(uri)`
+and `await read(uri)` return complete wire-result dictionaries for `skills/list`,
+`skills/get` and `resources/read`, respectively. URIs are arguments to that
+server, not URLs fetched by the host. The provider does not expose the manager,
+credentials, arbitrary RPC, or a new model tool. Consumers own consent, manifest
+verification, cache lifetimes and any acting-window policy; discovery grants none
+of those permissions.
+
+Skills requires modern negotiation, a peer declaring both Skills and Resources,
+and a demonstrably current connection. SDK 1.x and handshake-era servers still
+work for ordinary MCP operations, but contribute no Skills. For stdio the
+binding is to one spawned process and its captured configuration. For HTTP the
+supported case is one static HTTPS endpoint (or numeric loopback HTTP) with
+fixed headers, including an explicitly configured static cookie. Bound HTTP
+operations accept uncompressed JSON replies up to 4 MiB. Dynamic auth, redirects, server-issued
+cookies, streaming and legacy sessions do not provide that guarantee. Such
+traffic can disqualify Skills without being blocked for ordinary operations.
+Server definitions with unrecognized settings are not assumed safe for Skills.
+Disconnect, cleanup, or observed authority drift invalidates old handles and
+discards late results; a fresh connection must negotiate again. Neither
+transport attests to which user an upstream service associates with an
+unchanged credential. This producer and the matching Skills consumer are
+companion drafts: released tool-mcp alone does not supply this channel.
+
 ## Protocol and SDK support
 
 The MCP spec revision this module speaks is determined by the installed `mcp` SDK:

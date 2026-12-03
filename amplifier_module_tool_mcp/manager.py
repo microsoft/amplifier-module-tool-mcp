@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,12 @@ class MCPManager:
         """
         self.config = MCPConfig(config)
         self.coordinator = coordinator
+        self._skills_servers: frozenset[str] | None = None
+        if "skills_servers" in config:
+            labels = config["skills_servers"]
+            if not isinstance(labels, list) or not all(isinstance(s, str) for s in labels):
+                raise ValueError("skills_servers must be a list of host-assigned server labels")
+            self._skills_servers = frozenset(labels)
         self.clients: dict[str, MCPClient | MCPStreamableHTTPClient] = {}
         self.tools: dict[str, MCPToolWrapper] = {}
         self.resources: dict[str, MCPResourceWrapper] = {}
@@ -180,6 +187,19 @@ class MCPManager:
         # Default to stdio
         return "stdio"
 
+    def _skills_options(self, name: str, config: dict, supported: set[str]) -> dict:
+        # Called *after* provenance admission. Unknown settings could select an
+        # account, lease, disabled source, etc. Never silently reinterpret one
+        # as a static Skills connection. Ordinary clients keep their old policy.
+        if (
+            callable(getattr(self.coordinator, "register_contributor", None))
+            and isinstance(name, str) and re.fullmatch(r"[\w.-]{1,128}", name, re.ASCII)
+            and (self._skills_servers is None or name in self._skills_servers)
+            and config.keys() <= supported
+        ):
+            return {"offer_skills": True}
+        return {}
+
     async def _start_stdio_server(
         self, server_name: str, server_config: dict[str, Any], *, ephemeral: bool = False
     ) -> None:
@@ -208,6 +228,7 @@ class MCPManager:
             env,
             verbose_servers=self.verbose_servers,
             server_log_dir=self.server_log_dir,
+            **self._skills_options(server_name, server_config, {"type", "command", "args", "env"}),
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
@@ -233,6 +254,7 @@ class MCPManager:
         # Create and connect client
         client = MCPStreamableHTTPClient(
             server_name, url, headers,
+            **self._skills_options(server_name, server_config, {"type", "url", "headers"}),
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
@@ -302,13 +324,15 @@ class MCPManager:
         for registry, wrapper in pending:
             registry[wrapper.name] = wrapper
 
+    def retire(self) -> None:
+        """Withdraw this mount's authority before awaiting teardown."""
+        for client in self.clients.values():
+            client.retire()
+
     async def stop(self) -> None:
         """Stop all MCP servers cleanly."""
         logger.info("Stopping MCP manager...")
-
-        # A wrapper retained by a previous session must not reopen its transport.
-        for client in self.clients.values():
-            client.retire()
+        self.retire()
 
         # Disconnect all servers in parallel
         await asyncio.gather(

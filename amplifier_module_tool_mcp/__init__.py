@@ -15,6 +15,7 @@ from typing import Any
 from amplifier_core import ModuleCoordinator
 
 from amplifier_module_tool_mcp.manager import MCPManager
+from amplifier_module_tool_mcp.skills_provider import CHANNEL, SkillsProvider
 
 __version__ = "0.3.1"
 __all__ = ["mount", "MCPManager"]
@@ -40,8 +41,16 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     coordinator.register_capability("mcp.ephemeral_ready", None)
     manager = MCPManager(config or {}, coordinator)
     mounted = {}
+    provider: SkillsProvider | None = None
 
     async def cleanup():
+        nonlocal provider
+        # Core retains callbacks for the coordinator lifetime. Revoke before
+        # the first await; a collected callback then contributes nothing.
+        manager.retire()
+        if provider is not None:
+            provider._close()
+            provider = None
         coordinator.register_capability("mcp.ephemeral_ready", None)
         try:
             for name, wrapper in mounted.items():
@@ -95,6 +104,13 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
 
         if ephemeral is not None:
             coordinator.register_capability("mcp.ephemeral_ready", sorted(ephemeral))
+        register = getattr(coordinator, "register_contributor", None)
+        if callable(register):
+            provider = SkillsProvider(manager.clients)
+            register(
+                CHANNEL, "tool-mcp",
+                lambda: provider if provider is not None and provider.servers() else None,
+            )
     except BaseException:
         await cleanup()
         raise

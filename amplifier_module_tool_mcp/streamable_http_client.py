@@ -74,6 +74,7 @@ class MCPStreamableHTTPClient:
         redact_connection_details: bool = False,
         discovery: Literal["all", "tools"] = "all",
         read_timeout_seconds: float | None = None,
+        offer_skills: bool = False,
     ):
         """
         Initialize Streamable HTTP MCP client.
@@ -86,8 +87,14 @@ class MCPStreamableHTTPClient:
             redact_connection_details: Hide transient transport details in diagnostics
             discovery: Discover all capabilities (default), or only paginated tools
             read_timeout_seconds: Optional positive SDK session read timeout
+            offer_skills: Host-admitted opt-in to the static-principal Skills profile
         """
         validate_options(discovery, read_timeout_seconds)
+        if type(offer_skills) is not bool:
+            raise ValueError("MCP offer_skills must be a boolean")
+        self.offer_skills = offer_skills
+        self._skills = None
+        self._skills_negotiated = False
         self.discovery = discovery
         self.read_timeout_seconds = read_timeout_seconds
         self.server_name = server_name
@@ -216,6 +223,16 @@ class MCPStreamableHTTPClient:
             ) as http_client:
                 guard = HTTPApprovalGuard(self, http_client)
                 self._approval_http = guard
+                skills_options = {}
+                if self.offer_skills:
+                    from .http_skills import HTTPSkillsObserver
+                    from .skills_provider import session_options
+
+                    skills_options = session_options(True)
+                    if skills_options:
+                        guard.skills = HTTPSkillsObserver.attach(self, http_client, guard)
+                    if guard.skills is None:
+                        skills_options = {}
                 async with streamable_http_client(
                     self.url, http_client=guard.transport
                 ) as conn:
@@ -245,6 +262,7 @@ class MCPStreamableHTTPClient:
                     session_kwargs: dict[str, Any] = {
                         "client_info": build_client_info(),
                         **session_timeout_kwargs(self.read_timeout_seconds),
+                        **skills_options,
                     }
                     if self._log_level is not None and supports_log_level_kwarg():
                         session_kwargs["log_level"] = self._log_level
@@ -261,7 +279,24 @@ class MCPStreamableHTTPClient:
 
                         self.session = session
                         guard.session = session
+                        if guard.skills is not None:
+                            from .skills_provider import BoundSkills, negotiated
+
+                            self._skills_negotiated = negotiated(session, skills_options)
+                            if self._skills_negotiated and guard.skills.adopt(session):
+                                self._skills = BoundSkills(
+                                    session, guard.skills.current, self.read_timeout_seconds,
+                                    scope=guard.skills.call,
+                                )
+                                guard.skills.bound = self._skills
+                            if self._skills is None:
+                                guard.skills.close()
+                                guard.skills = None
                         await self._discover_capabilities()
+                        if guard.skills is not None and not guard.skills.static_current():
+                            self._skills = None
+                            guard.skills.close()
+                            guard.skills = None
                         self._connected = True
                         self._circuit_breaker.record_success()
                         self._last_error = None
@@ -310,6 +345,10 @@ class MCPStreamableHTTPClient:
 
         finally:
             # Clear state
+            if self._approval_http is not None and self._approval_http.skills is not None:
+                self._approval_http.skills.close()
+            self._skills = None
+            self._skills_negotiated = False
             self.session = None
             self._approval_http = None
             self._connected = False
@@ -382,15 +421,22 @@ class MCPStreamableHTTPClient:
         if not self.session:
             return
 
-        self.tools = await discover_tools(self.session)
+        # Only a negotiated modern Skills peer may be extension-only. Preserve
+        # mandatory ordinary tool discovery on all default/legacy paths.
+        caps = self.session.server_capabilities if self._skills_negotiated else None
+        self.tools = (
+            [] if caps is not None and caps.tools is None
+            else await discover_tools(self.session)
+        )
         if self.discovery == "tools":
             self.resources, self.prompts = [], []
             return
         self.resources = await discover_resources(
             self.session, server_name=self.server_name
         )
-        self.prompts = await discover_prompts(
-            self.session, server_name=self.server_name
+        self.prompts = (
+            [] if caps is not None and caps.prompts is None
+            else await discover_prompts(self.session, server_name=self.server_name)
         )
 
     async def call_tool(
