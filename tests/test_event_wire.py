@@ -281,6 +281,12 @@ def assert_hook_identity(view):
         assert event["server"] == "docs"
         assert event["name"] == EVENT_NAME
         assert event["kind"] in {"occurrence", "gap", "terminated", "error"}
+        assert event["delivery"] == "poll"
+        assert event["untrusted"] is True
+        if event["kind"] == "occurrence":
+            assert "payload" in event and "data" not in event
+        else:
+            assert not {"data", "payload"} & event.keys()
 
 
 async def test_wire_occurrence_gap_termination_and_status_only(peer):
@@ -295,7 +301,28 @@ async def test_wire_occurrence_gap_termination_and_status_only(peer):
         assert event["untrusted"] is True
         assert event["eventId"] == "evt-first"
         assert event["eventTimestamp"] == _PEER.EVENT_TIME
-        assert event["data"] == _PEER.occurrence("evt-first")["data"]
+        # Compare with the exact JSON submitted to stdout / the HTTP response
+        # body, not a fresh reconstruction from the fixture's factory.
+        submitted = [
+            occurrence
+            for call in peer.calls("events/poll")
+            for occurrence in json.loads(call["response"]).get("result", {}).get("events", [])
+        ]
+        assert len(submitted) == 1
+        occurrence = submitted[0]
+        assert set(occurrence) == {"eventId", "name", "timestamp", "data"}
+        assert event["payload"] == occurrence["data"]
+        assert event["eventId"] == occurrence["eventId"]
+        assert event["eventTimestamp"] == occurrence["timestamp"]
+        assert event["payload"]["data"] == {
+            "steps": [{"status": "nested-public-value"}]
+        }
+        for key in ("server", "name", "subscription_id", "kind"):
+            assert event["payload"][key] != event[key], "Payload spoofed hook provenance"
+        assert set(event) == {
+            "server", "name", "subscription_id", "kind", "delivery", "untrusted",
+            "eventId", "eventTimestamp", "payload", "timestamp",
+        }
         assert event["timestamp"] != event["eventTimestamp"], (
             "Upstream overwrote Core receipt time"
         )
@@ -332,7 +359,7 @@ async def test_finite_http_sse_poll_to_status_view(tmp_path):
         async with mounted(peer) as (_, view):
             await eventually(lambda: len(view.events) == 3, "No complete SSE poll flow")
             assert [e["kind"] for e in view.events] == ["occurrence", "gap", "terminated"]
-            assert view.events[0]["data"]["status"] == "passed"
+            assert view.events[0]["payload"]["status"] == "passed"
             assert_modern_wire(peer)
             assert not peer.calls("events/stream")
     finally:

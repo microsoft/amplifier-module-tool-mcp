@@ -221,11 +221,20 @@ async def test_checkpoint_advances_only_after_entire_batch_handled(sub):
     assert actions[:7] == ["list", "load", "poll", "gap", "occurrence", "occurrence", "save"]
     assert report["kind"] == "terminated" and report["error"]["code"] == -32024
     event = hooks.occurrences[0]
+    assert event == {
+        **sub.envelope("occurrence"),
+        "eventId": "e1",
+        "eventTimestamp": "2026-12-03T10:00:00Z",
+        "payload": {"subject": "untrusted subject"},
+    }
     assert event["eventTimestamp"] == "2026-12-03T10:00:00Z"
     assert event["untrusted"] is True
     assert "timestamp" not in event
     assert "REMOTE" not in repr(hooks.events)
     assert "arguments" not in event and "cursor" not in event
+    for item in [report, *hooks.events]:
+        if item["kind"] != "occurrence":
+            assert not {"data", "payload"} & item.keys()
 
 
 @pytest.mark.asyncio
@@ -424,18 +433,42 @@ async def test_explicit_host_receipt_can_wrap_real_core(sub):
 @pytest.mark.asyncio
 async def test_mutating_hook_cannot_change_later_occurrence_or_terminal_report(sub):
     def mutate(data):
-        data["data"]["subject"] = "CHANGED BY HOOK"
+        data["payload"]["subject"] = "CHANGED BY HOOK"
+        data["payload"]["data"]["steps"][0]["status"] = "CHANGED BY HOOK"
+        data["payload"]["data"]["steps"].append({"status": "ADDED BY HOOK"})
         data["kind"] = "terminated"
         return True
 
-    shared = {"subject": "original"}
+    shared = {
+        "subject": "original",
+        "data": {"steps": [{"status": "original nested value"}]},
+        "server": "untrusted-server",
+        "kind": "terminated",
+    }
+    original = deepcopy(shared)
+    raw = batch(occurrence(data=shared), occurrence("e2", data=shared))
+
+    class RetainedSession(Session):
+        async def poll_events(self, *args, **kwargs):
+            if not self.poll_calls:
+                await super().poll_events(*args, **kwargs)
+                return raw  # Retain the exact adapter result for isolation checks.
+            return await super().poll_events(*args, **kwargs)
+
     hooks = Hooks(results=[mutate])
     report = await observe(
-        sub, Session([batch(occurrence(data=shared), occurrence("e2", data=shared))]), hooks,
+        sub, RetainedSession([raw]), hooks,
     )
-    assert hooks.occurrences[1]["data"] == {"subject": "original"}
+    assert len(hooks.occurrences) == 2
+    for event in hooks.occurrences:
+        assert event["payload"] == original
+        assert "data" not in event
+        assert event["server"] == sub.server and event["kind"] == "occurrence"
+    assert raw["events"][0]["data"] is shared
+    assert raw["events"][1]["data"] is shared
     assert report["kind"] == "terminated"
-    assert shared == {"subject": "original"}
+    assert not {"data", "payload"} & report.keys()
+    assert shared == original
 
 
 @pytest.mark.asyncio
@@ -621,6 +654,8 @@ async def test_protocol_failures_stop_without_reconnect_or_text(sub, code, kind)
     session, hooks, store = Session([protocol_error(code)]), Hooks(), Checkpoint()
     report = await observe(sub, session, hooks, checkpoint=store, checkpoint_key="k")
     assert report["kind"] == kind
+    assert not {"data", "payload"} & report.keys()
+    assert all(not {"data", "payload"} & item.keys() for item in hooks.events)
     assert "REMOTE" not in repr(hooks.events)
     assert len(session.poll_calls) == 1 and len(session.list_calls) == 1
     assert store.cursor == "prior"

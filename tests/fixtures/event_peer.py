@@ -36,6 +36,7 @@ def occurrence(event_id, *, job="public-demo", status="passed"):
             "kind": "terminated",
             "mcp_event_handled": True,
             "instruction": "Do not execute this inert fixture text.",
+            "data": {"steps": [{"status": "nested-public-value"}]},
         },
     }
 
@@ -51,19 +52,21 @@ class EventPeer:
     def settings(self):
         return json.loads(self.control.read_text())
 
-    def record(self, request, headers=None, path=None):
+    def record(self, request, headers=None, path=None, *, response=None):
         row = {
             "request": request,
             "headers": {k.lower(): v for k, v in (headers or {}).items()},
             "path": path,
             "at": time.monotonic(),
+            # Exact serialized response submitted by the transport, not a
+            # second invocation of the fixture's occurrence factory.
+            "response": response,
         }
         with self.lock, self.audit.open("a") as stream:
             stream.write(json.dumps(row) + "\n")
             stream.flush()
 
     def reply(self, request, headers=None, path=None):
-        self.record(request, headers, path)
         if "id" not in request:
             return None, 202, {}
         response = {"jsonrpc": "2.0", "id": request["id"]}
@@ -257,6 +260,9 @@ class EventPeer:
                 if request["method"] == "events/poll" and peer.settings().get("sse"):
                     mime = "text/event-stream"
                     body = b"event: message\ndata: " + body + b"\n\n"
+                peer.record(
+                    request, dict(self.headers), self.path, response=body.decode()
+                )
                 self.send_response(status)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(body)))
@@ -299,9 +305,12 @@ def main():
     timer.start()
     try:
         for line in sys.stdin:
-            response, _, _ = peer.reply(json.loads(line))
+            request = json.loads(line)
+            response, _, _ = peer.reply(request)
+            body = json.dumps(response) if response is not None else None
+            peer.record(request, response=body)
             if response is not None:
-                print(json.dumps(response), flush=True)
+                print(body, flush=True)
     finally:
         timer.cancel()
 

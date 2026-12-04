@@ -82,7 +82,13 @@ and optional `env`. A same-named connection from a fallback config file or an
 ephemeral attachment is **not** substituted. Use a new host mount to change
 subscriptions. Cleanup cancels and joins the loops; poll has no unsubscribe RPC.
 
-### 3. Register a status hook before mounting the module
+### 3. Discover the Amplifier hook and attach a status view
+
+Mounting `tool-mcp` declares one local hook name, **`mcp:event`**, on Core's
+[`observability.events` contribution channel](https://github.com/microsoft/amplifier-core/blob/9614052f7c9e493977dcba3f5c98ebd4d8591ec5/docs/specs/CONTRIBUTION_CHANNELS.md).
+A consumer can discover it even with no MCP server or subscriptions. This
+declaration does not list remote topics, subscribe, make an RPC or emit an
+event. Steps 1 and 2 above concern a *server's* event types instead.
 
 ```python
 from amplifier_core import HookResult
@@ -95,7 +101,7 @@ async def on_event(event, item):
     slot = item["subscription_id"]  # local to this selection and mount
     if item["kind"] == "occurrence":
         # Interpret only a field your view understands, never as a command.
-        value = item["data"].get("status")
+        value = item["payload"].get("status")
         status[slot] = value if value in ("queued", "running", "passed", "failed") else "unknown"
     elif item["kind"] == "gap":
         status[slot] = "possibly stale"
@@ -103,12 +109,29 @@ async def on_event(event, item):
         status[slot] = "observation stopped"
     return HookResult(action="continue")
 
-coordinator.hooks.register("mcp:event", on_event, name="ci-status")
+# In a separate consumer, after tool modules have mounted (e.g. on_session_ready):
+groups = await coordinator.collect_contributions("observability.events")
+if any(isinstance(group, list) and "mcp:event" in group for group in groups):
+    coordinator.hooks.register("mcp:event", on_event, name="ci-status")
 ```
 
+This listener receives **future** emissions only. Configured pollers start
+during `tool-mcp` mount; a hook module that discovers the name at session
+readiness can miss the first occurrence or an early stop. If the first
+notification matters, have the host register the known `mcp:event` handler
+**before** mounting `tool-mcp`, instead of registering it a second time at
+readiness. Discovery does not buffer or replay hook calls.
+
 `server`, `name`, `subscription_id`, `kind` and `delivery` identify the host
-selection. For an occurrence, `eventId`, `eventTimestamp` and nested `data`
-are untrusted upstream values; Core's `timestamp` is hook receipt time.
+selection. Only `kind: "occurrence"` carries `payload`: a copy of that MCP
+occurrence's `data` object, with its nested fields unchanged. For example,
+wire `"data": {"data": {"status": "passed"}}` becomes hook
+`"payload": {"data": {"status": "passed"}}`. Earlier versions of this draft
+used `item["data"]`; update those hook consumers to `item["payload"]`.
+`eventId`, `eventTimestamp` and `payload` are untrusted upstream values;
+Core's `timestamp` is hook receipt time. Gaps, stops/errors and runtime wait
+results have no payload. Neither the wire field nor Core's `HookResult.data`
+acknowledgement has been renamed.
 Receipt (including a gap) **does not authorize** a resource read, tool call,
 model turn or any other action. Reconciliation requires a separate host
 decision and the ordinary authorization path.
@@ -235,6 +258,12 @@ order within a subscription; there is no cross-subscription ordering.
 uv run --with 'mcp==2.3.0' pytest tests/test_event*.py tests/test_http_events_binding.py tests/test_runtime_wait_wire.py
 uv run --with 'mcp==1.24.0' pytest tests/test_event_selection.py tests/test_end_to_end.py
 ```
+
+To exercise the actual logging consumer, include
+[`amplifier-module-hooks-logging`](https://github.com/microsoft/amplifier-module-hooks-logging/tree/a4efafc834938ea53006808313e840b1136cb296)
+in the SDK 2.3.0 test environment and run `pytest tests/test_event_hook_discovery.py`.
+The consumer discovers `mcp:event` before the test starts its stdio peer; the
+same test with auto-discovery disabled produces no event log.
 
 The [real wire tests](tests/test_event_wire.py) use a subprocess and a
 loopback HTTP endpoint, mount the actual module, update a Core status hook,

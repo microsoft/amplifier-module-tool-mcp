@@ -21,7 +21,7 @@ class _CheckpointHooks:
     async def emit(self, name, envelope):
         result = await self.hooks.emit(name, envelope)
         # Only a trusted handler can add this top-level receipt. Server fields
-        # are nested under `data` and never merged into the host envelope.
+        # are nested under `payload` and never merged into the host envelope.
         return (
             result.action in ("continue", "modify")
             and isinstance(result.data, dict)

@@ -661,7 +661,7 @@ async def observe(
                     "eventId": event["eventId"],
                     # Core owns top-level timestamp (receipt time).
                     "eventTimestamp": event["timestamp"],
-                    "data": event["data"],
+                    "payload": event["data"],
                 }, require_ack=checkpoint is not None)
 
         return await _run(

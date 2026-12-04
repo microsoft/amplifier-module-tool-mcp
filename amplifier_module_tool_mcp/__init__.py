@@ -22,6 +22,23 @@ __all__ = ["MCPManager", "mount"]
 logger = logging.getLogger(__name__)
 
 
+def _claim_event_declaration(coordinator):
+    # Core appends contributors (even under the same name) and has no public
+    # unregister. Keep one callback per coordinator, not one per remount. It
+    # holds only mount tokens, never a manager, session, connection or handler.
+    key = "tool-mcp.event-declaration-owners"
+    owners = coordinator.get_capability(key)
+    if owners is None:
+        owners = set()
+        coordinator.register_contributor(
+            "observability.events", "tool-mcp", lambda: ["mcp:event"] if owners else None
+        )
+        coordinator.register_capability(key, owners)
+    token = object()
+    owners.add(token)
+    return lambda: owners.discard(token)
+
+
 async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = None):
     """
     Mount the MCP tool module.
@@ -40,8 +57,10 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     coordinator.register_capability("mcp.ephemeral_ready", None)
     manager = MCPManager(config or {}, coordinator)
     mounted = {}
+    release_declaration = _claim_event_declaration(coordinator)
 
     async def cleanup():
+        release_declaration()
         if manager.events.wait_tool is not None:
             manager.events.wait_tool.retire()
         coordinator.register_capability("mcp.ephemeral_ready", None)
