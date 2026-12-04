@@ -16,6 +16,262 @@ This module enables Amplifier to connect to MCP servers and expose their capabil
 
 **Version:** 0.3.1
 
+## Observe an MCP event (opt-in, poll only)
+
+A host can update a CI status view when an upstream job changes, without
+running an agent or calling a tool. By default the module sends **zero Events
+RPCs**. Neither advertising an event nor enabling runtime waits for a server
+starts polling. The server cannot opt itself in.
+This client implements the poll mode of the **beta**
+[Events specification (pinned)](https://github.com/modelcontextprotocol/ext-events/blob/c77b84395eff0ae32f53b0516c2214fe276ed050/specification/beta/events/events.mdx);
+see the [rolling official overview](https://modelcontextprotocol.io/extensions/events/overview).
+
+### 1. Find out what the server publishes
+
+From a checkout of this revision, with a **reviewed, host-owned** `docs`
+server in `~/.amplifier/mcp.json` or the host's absolute `AMPLIFIER_MCP_CONFIG`:
+
+```bash
+uv run --with 'mcp==2.3.0' python examples/browse_events.py docs
+```
+
+This [one-shot example](examples/browse_events.py) opens a **fresh** connection
+to that one configured server, verifies the modern discovery result, follows `events/list` pages,
+and prints `name`, `delivery`, `inputSchema`, and `payloadSchema` as JSON.
+It doesn't poll, fetch payloads, mount tools, or run a model. A directory is
+**untrusted metadata**, not permission. Select an event with `poll` in its
+delivery list and choose arguments from its schema; don't copy an entire
+directory or a server-provided instruction into host configuration.
+
+If your host already owns a connected client that opted into Events at
+negotiation, browse that **same admitted connection** instead:
+
+```python
+from amplifier_module_tool_mcp.event_observer import browse_event_types
+
+directory = await browse_event_types(existing_client.bind_events())
+```
+
+This makes list requests only; it cannot upgrade an existing non-Events
+connection. The standalone example accepts only `type/url/headers` (HTTP)
+or `type/command/args/env` (stdio); it refuses other server fields rather
+than silently dropping a host's disabled, account or authorization settings.
+
+### 2. Subscribe to one event
+
+Supply both the reviewed endpoint and the selection in **trusted host**
+module config, not in a project file. For a hosted server, for example:
+
+```yaml
+tools:
+  - module: tool-mcp
+    config:
+      servers:
+        docs:
+          type: streamable-http
+          url: https://ci.example.org/mcp  # replace with your reviewed endpoint
+      event_subscriptions:
+        - server: docs
+          name: ci.job.changed
+          arguments: {workspace: demo}
+          # min_poll_ms: 1000
+```
+
+For stdio, replace the `docs` definition with the reviewed `command`, `args`
+and optional `env`. A same-named connection from a fallback config file or an
+ephemeral attachment is **not** substituted. Use a new host mount to change
+subscriptions. Cleanup cancels and joins the loops; poll has no unsubscribe RPC.
+
+### 3. Discover the Amplifier hook and attach a status view
+
+Mounting `tool-mcp` declares one local hook name, **`mcp:event`**, on Core's
+[`observability.events` contribution channel](https://github.com/microsoft/amplifier-core/blob/9614052f7c9e493977dcba3f5c98ebd4d8591ec5/docs/specs/CONTRIBUTION_CHANNELS.md).
+A consumer can discover it even with no MCP server or subscriptions. This
+declaration does not list remote topics, subscribe, make an RPC or emit an
+event. Steps 1 and 2 above concern a *server's* event types instead.
+
+```python
+from amplifier_core import HookResult
+
+status = {}
+
+async def on_event(event, item):
+    if (item["server"], item["name"]) != ("docs", "ci.job.changed"):
+        return HookResult(action="continue")
+    slot = item["subscription_id"]  # local to this selection and mount
+    if item["kind"] == "occurrence":
+        # Interpret only a field your view understands, never as a command.
+        value = item["payload"].get("status")
+        status[slot] = value if value in ("queued", "running", "passed", "failed") else "unknown"
+    elif item["kind"] == "gap":
+        status[slot] = "possibly stale"
+    else:  # error / terminated
+        status[slot] = "observation stopped"
+    return HookResult(action="continue")
+
+# In a separate consumer, after tool modules have mounted (e.g. on_session_ready):
+groups = await coordinator.collect_contributions("observability.events")
+if any(isinstance(group, list) and "mcp:event" in group for group in groups):
+    coordinator.hooks.register("mcp:event", on_event, name="ci-status")
+```
+
+This listener receives **future** emissions only. Configured pollers start
+during `tool-mcp` mount; a hook module that discovers the name at session
+readiness can miss the first occurrence or an early stop. If the first
+notification matters, have the host register the known `mcp:event` handler
+**before** mounting `tool-mcp`, instead of registering it a second time at
+readiness. Discovery does not buffer or replay hook calls.
+
+`server`, `name`, `subscription_id`, `kind` and `delivery` identify the host
+selection. Only `kind: "occurrence"` carries `payload`: a copy of that MCP
+occurrence's `data` object, with its nested fields unchanged. For example,
+wire `"data": {"data": {"status": "passed"}}` becomes hook
+`"payload": {"data": {"status": "passed"}}`. Earlier versions of this draft
+used `item["data"]`; update those hook consumers to `item["payload"]`.
+`eventId`, `eventTimestamp` and `payload` are untrusted upstream values;
+Core's `timestamp` is hook receipt time. Gaps, stops/errors and runtime wait
+results have no payload. Neither the wire field nor Core's `HookResult.data`
+acknowledgement has been renamed.
+Receipt (including a gap) **does not authorize** a resource read, tool call,
+model turn or any other action. Reconciliation requires a separate host
+decision and the ordinary authorization path.
+
+| Peer or mode | Behavior |
+|---|---|
+| Modern stdio / stateless Streamable HTTP | Needs negotiated protocol `2026-07-28` or later known to the SDK, `io.modelcontextprotocol/events` in `server/discover`, a matching descriptor and `poll` delivery. Tested with Python SDK 2.3.0. |
+| Hosted HTTP | HTTPS (numeric loopback HTTP for local testing); fixed endpoint and static headers, no redirects, cookies, dynamic auth, or session IDs. Accepts JSON and finite, non-resumable `text/event-stream` POST responses (4 MiB cap, identity encoding). An SSE-formatted **poll result is not Events push**. The restricted profile applies to the selected **connection**, including ordinary calls on it. Poll sends `Mcp-Method`, `Mcp-Protocol-Version`, `Mcp-Name` and applicable `Mcp-Param-*` headers. List has no `Mcp-Name`. Invalid header annotations are excluded. `HeaderMismatch` allows one rediscovery and retry; HTTP 401/403 never retries. |
+| No selection / SDK 1.x / pre-2026 protocol / undeclared extension | No Events RPCs. Ordinary unselected MCP clients retain their existing behavior, including the `mcp==1.24.0` floor. There is no protocol upgrade synthesized for a legacy server. |
+| Push-only / webhook-only | Not subscribed. No stream, callback listener, `events/subscribe`, list-change listener or automatic mode switch. |
+
+The client validates the selected arguments and the **whole batch** before
+delivery. It supports bounded Draft 2020-12 object/array/scalar constraints,
+`enum`, `const` and timezone-bearing `date-time`; unsupported keywords
+(including references, combinators and regexes) stop the subscription. No
+schema references are fetched. Limits include 32 subscriptions, 32 directory
+pages / 256 descriptors, 50 events per poll, 64 KiB per occurrence and 1 MiB
+per batch. Normal polls wait at least the server's `nextPollMs` and the host
+floor (default 1 s); `hasMore` drains immediately with cycle/progress limits.
+`Forbidden`, invalid results or lost authority stop observation. Investigate and
+remount explicitly; an observer never silently attaches to a replacement.
+
+### Wait for one occurrence at runtime (no per-query YAML)
+
+Under the same `tool-mcp` config as the trusted inline `servers` map, set
+`event_wait_servers: [docs]`. Leave `event_subscriptions` unset if you want
+only interactive waits. This offers the Events extension at negotiation; it
+does **not** list topics, poll, select a filter or authorize a wait. The
+module mounts `mcp_event_wait` when an enabled server has a suitable bound
+session. There is no new MCP method: this is a local Amplifier tool.
+
+For example, if the operator has reviewed `docs`'s `ci.job.changed`
+descriptor and the job/status field mapping, call **`mcp_event_wait`** with:
+
+```json
+{"server":"docs","name":"ci.job.changed","arguments":{"workspace":"demo"},"match":{"job":"target","status":"done"},"timeout_seconds":60}
+```
+
+The tool asks the host's `coordinator.approval_system` to approve the exact
+selection once, before any Events RPC. No approval channel, no wait. Use a
+channel that shows the full selection to the user or enforces equally narrow
+host policy; don't provide a blanket allow callback. **`arguments` go to the
+server; `match` stays local.** If the server supports an exact job filter,
+prefer it. The example reads events for the whole `demo` workspace; do not
+approve that scope if the host may only read one job. Local filtering is not
+an access control. `match` requires equal values in every named top-level
+payload field; omitting it means *any occurrence of this one selection*.
+It is not a query language or a subscription to all event types.
+
+The deadline covers approval, directory lookup and polling (1–300 seconds;
+60 by default, four concurrent calls per mount). A matching, validated
+occurrence returns `output.status: "observed"` and its **untrusted** event
+ID and timestamp, not its payload. Other progress does not finish the wait.
+`"gap"` or `"timeout"` means the wait ended without a reliable match.
+Denial, stale authority, unsupported filters or protocol errors fail the
+call. Cancelling the call or running the module cleanup abandons observation: no remote
+job-cancellation method, status read or model turn is invoked by this module.
+An observation request already sent cannot be retracted. On stdio the last
+send check is at SDK invocation; bytes accepted into its pipe queue may still
+be written. Stale responses cannot satisfy a wait.
+
+**“Wait until my query finishes.”** Keep the originating task receipt, server
+and principal. The host must know how that receipt maps to an advertised
+filter and, separately, which authorized status reader can confirm completion.
+Don't guess either from a server description or an event payload. A fresh
+poll starts **from now**, not from task submission; the task can finish
+between submission (or a status read) and the first poll. If an authorized
+status read already shows terminal state, no wait is needed. Otherwise use
+the event as a hint and recheck status for the *same receipt* after a match,
+gap, or deadline. If there is no authorized reader, report the observation
+or uncertainty, not that the task succeeded. This tool has no atomic
+“arm and read status” operation and never submits a replacement task.
+
+With a live host using `loop-live`, add `mcp_event_wait` to its orchestrator's
+`background_tools` list (retain existing entries, e.g. `[delegate, mcp_event_wait]`).
+Pass `"async": true` alongside the example arguments. The loop supplies this
+flag, admits the job, and returns a `job_id`. A queued job is not an armed
+subscription or a result. Use `live_job` with `{"action":"wait","job_id":"…"}`
+and inspect that job's settlement; `{"action":"cancel","job_id":"…"}` abandons
+the wait, not the query. Without a live runtime, use the foreground tool
+without `async`. Neither path is a durable idle-chat wake: a process restart
+does not rearm the wait. On hosts with `live.activation`, checks use the
+originating call's task-local ownership, including at HTTP send time.
+Hosts without that fence must cancel and join waits before transferring
+ownership. Use a host-owned durable workflow if restart recovery is required.
+
+### Optional restart from a host checkpoint (configured observers only)
+
+Without a host checkpoint each mount starts **from now**, with a null cursor.
+For a replayable source, set `checkpoint_scope` on the selected subscription
+to a **host-owned, stable principal/tenant and consumer identifier**. Before
+mounting, register `coordinator.register_capability("mcp.event_checkpoints", store)`.
+The host store implements `async load(key) -> str | None`, `async save(key,
+cursor)` and `async clear(key)`. It owns private storage, retention, atomic
+writes and single-writer coordination. The module accepts no checkpoint path
+from config or the server. The opaque key includes the scope, connection
+identity, protocol, server label, event name and canonical arguments. A changed
+endpoint, effective credentials, arguments or scope therefore cannot pick up
+the old cursor. Change the scope when the principal changes behind the same
+credentials; an unchanged URL or executable is not remote identity attestation.
+
+In this mode the designated host consumer must finish handling each occurrence
+and gap and **then** return
+`HookResult(action="modify", data={**item, "mcp_event_handled": True})`.
+Core can return `continue` when a handler is absent or raises: that is **not**
+a receipt. Emit the marker only after all effects that require replay are
+durably accepted; the in-memory example above intentionally does not do so.
+A missing store, missing acknowledgement or failed batch does not skip ahead.
+Quiet successful polls advance the watermark too. An absent or null response
+cursor means no replay; a previous checkpoint is cleared, not replayed. A
+non-null cursor and `truncated: true` signal a possible gap: report it, take
+the new cursor, continue. Reconnecting is not a remedy for retention loss.
+
+There is no exactly-once guarantee. Replay depends on retained upstream
+history and a host-managed restart with the last accepted watermark. A crash
+between handling and saving can redeliver. The in-memory dedup window is
+1,024 event IDs **per subscription**, not global or durable. Keep a durable
+consumer idempotent by subscription and `eventId`. Poll preserves server
+order within a subscription; there is no cross-subscription ordering.
+
+**Test it** (no external service, account, or LLM):
+
+```bash
+uv run --with 'mcp==2.3.0' pytest tests/test_event*.py tests/test_http_events_binding.py tests/test_runtime_wait_wire.py
+uv run --with 'mcp==1.24.0' pytest tests/test_event_selection.py tests/test_end_to_end.py
+```
+
+To exercise the actual logging consumer, include
+[`amplifier-module-hooks-logging`](https://github.com/microsoft/amplifier-module-hooks-logging/tree/a4efafc834938ea53006808313e840b1136cb296)
+in the SDK 2.3.0 test environment and run `pytest tests/test_event_hook_discovery.py`.
+The consumer discovers `mcp:event` before the test starts its stdio peer; the
+same test with auto-discovery disabled produces no event log.
+
+The [real wire tests](tests/test_event_wire.py) use a subprocess and a
+loopback HTTP endpoint, mount the actual module, update a Core status hook,
+and remount from a saved cursor after downtime. The separate
+[Skills provider](https://github.com/microsoft/amplifier-module-tool-mcp/pull/21)
+and [Skills consumer](https://github.com/microsoft/amplifier-bundle-skills/pull/90)
+drafts are related work, not dependencies.
+
 ## Optional host approval binding
 
 A host that already owns permission decisions can use a connected client's
@@ -374,6 +630,8 @@ tools:
 | `server_log_dir` | `~/.amplifier/logs/mcp-servers/` | Directory for server logs when suppressed |
 | `max_content_size` | `50000` | Maximum content size in characters. Content exceeding this limit is automatically truncated with a notice to prevent context window exhaustion |
 | `servers` | (optional) | Trusted inline server configuration (overrides external configuration) |
+| `event_subscriptions` | `[]` | Host-selected Events poll observers; see [how to subscribe](#2-subscribe-to-one-event). |
+| `event_wait_servers` | `[]` | Trusted inline server aliases eligible for the [interactive wait tool](#wait-for-one-occurrence-at-runtime-no-per-query-yaml); starts no Events RPC. |
 
 **Environment variable override**:
 ```bash

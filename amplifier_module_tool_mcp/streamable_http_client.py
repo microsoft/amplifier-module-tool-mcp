@@ -44,6 +44,7 @@ from .client_options import (
     session_timeout_kwargs,
     validate_options,
 )
+from .event_protocol import event_session_options
 from .http_approval import ApprovalSendStream, HTTPApprovalGuard
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ class MCPStreamableHTTPClient:
         redact_connection_details: bool = False,
         discovery: Literal["all", "tools"] = "all",
         read_timeout_seconds: float | None = None,
+        events_enabled: bool = False,
     ):
         """
         Initialize Streamable HTTP MCP client.
@@ -86,8 +88,13 @@ class MCPStreamableHTTPClient:
             redact_connection_details: Hide transient transport details in diagnostics
             discovery: Discover all capabilities (default), or only paginated tools
             read_timeout_seconds: Optional positive SDK session read timeout
+            events_enabled: Opt into the restricted modern static-HTTP Events profile
         """
         validate_options(discovery, read_timeout_seconds)
+        if type(events_enabled) is not bool:
+            raise ValueError("MCP events_enabled must be a boolean")
+        self.events_enabled = events_enabled
+        self._events_http = None
         self.discovery = discovery
         self.read_timeout_seconds = read_timeout_seconds
         self.server_name = server_name
@@ -131,6 +138,8 @@ class MCPStreamableHTTPClient:
         options = configuration_options(self.discovery, self.read_timeout_seconds)
         if options:
             configuration["client_options"] = options
+        if self.events_enabled:
+            configuration["events_enabled"] = True
         return configuration
 
     def approval_binding(self):
@@ -140,6 +149,14 @@ class MCPStreamableHTTPClient:
 
     def approval_scope(self, expected, tool_name, arguments, *, is_current=None):
         return bind(self, expected, tool_name, arguments, is_current=is_current)
+
+    def bind_events(self):
+        """Bind Events to this exact negotiated connection; never reconnect."""
+        from .http_events import BoundHTTPEvents
+
+        if not self.events_enabled or self._events_http is None:
+            raise ValueError("HTTP Events requires an explicitly enabled connection")
+        return BoundHTTPEvents(self._events_http)
 
     @property
     def is_connected(self) -> bool:
@@ -216,6 +233,14 @@ class MCPStreamableHTTPClient:
             ) as http_client:
                 guard = HTTPApprovalGuard(self, http_client)
                 self._approval_http = guard
+                event_options = event_session_options(self.events_enabled)
+                if event_options:
+                    from .http_events import StaticHTTPEventsProfile
+
+                    # Install before even server/discover: later opt-in cannot
+                    # establish the provenance of an already-opened connection.
+                    self._events_http = StaticHTTPEventsProfile(self, http_client, guard)
+                    guard.events = self._events_http
                 async with streamable_http_client(
                     self.url, http_client=guard.transport
                 ) as conn:
@@ -245,22 +270,31 @@ class MCPStreamableHTTPClient:
                     session_kwargs: dict[str, Any] = {
                         "client_info": build_client_info(),
                         **session_timeout_kwargs(self.read_timeout_seconds),
+                        **event_options,
                     }
                     if self._log_level is not None and supports_log_level_kwarg():
                         session_kwargs["log_level"] = self._log_level
-
                     async with ClientSession(read, ApprovalSendStream(write, guard), **session_kwargs) as session:
                         # Negotiate protocol version. On mcp>=2.0 this drives
                         # the full modern stateless handshake (server/discover
                         # + automatic legacy fallback); on mcp<2.0 (no
                         # negotiate_auto) it falls back to the legacy
                         # initialize() and logs that degradation once.
-                        self._protocol_version = await negotiate(
-                            session, server_name=self.server_name
-                        )
-
-                        self.session = session
-                        guard.session = session
+                        if self._events_http is not None:
+                            self.session = session
+                            guard.session = session
+                            self._events_http.session = session
+                            # No legacy fallback, GET channel or protocol session
+                            # is admitted by this explicitly selected profile.
+                            await session.discover()
+                            self._protocol_version = session.protocol_version
+                            self._events_http.adopt()
+                        else:
+                            self._protocol_version = await negotiate(
+                                session, server_name=self.server_name
+                            )
+                            self.session = session
+                            guard.session = session
                         await self._discover_capabilities()
                         self._connected = True
                         self._circuit_breaker.record_success()
@@ -310,6 +344,9 @@ class MCPStreamableHTTPClient:
 
         finally:
             # Clear state
+            if self._events_http is not None:
+                self._events_http.close()
+                self._events_http = None
             self.session = None
             self._approval_http = None
             self._connected = False
@@ -382,15 +419,20 @@ class MCPStreamableHTTPClient:
         if not self.session:
             return
 
-        self.tools = await discover_tools(self.session)
+        caps = self.session.server_capabilities if self._events_http is not None else None
+        self.tools = (
+            await discover_tools(self.session) if caps is None or caps.tools is not None else []
+        )
         if self.discovery == "tools":
             self.resources, self.prompts = [], []
             return
-        self.resources = await discover_resources(
-            self.session, server_name=self.server_name
+        self.resources = (
+            await discover_resources(self.session, server_name=self.server_name)
+            if caps is None or caps.resources is not None else []
         )
-        self.prompts = await discover_prompts(
-            self.session, server_name=self.server_name
+        self.prompts = (
+            await discover_prompts(self.session, server_name=self.server_name)
+            if caps is None or caps.prompts is not None else []
         )
 
     async def call_tool(
