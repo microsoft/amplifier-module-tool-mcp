@@ -135,6 +135,94 @@ generated transport diagnostics; it does not filter successful server content,
 structured server errors or independently emitted SDK/server logs. Hosts should
 pass credentials in headers or environment values, not in endpoint URLs.
 
+## Using Skills from a configured MCP connection (dated Beta profile)
+
+Configure the server **once**, in the usual host-owned MCP configuration. On
+Core hosts with contributor support, tool-mcp offers `io.modelcontextprotocol/skills`
+during ordinary negotiation with eligible servers. It does **not** list skills,
+fetch files, or open a second connection at mount. To restrict only Skills,
+set `skills_servers: [docs]` in the **tool-mcp module config**. Omit it for all
+eligible connections, or use `skills_servers: []` for none. The list narrows
+existing admission: it cannot enable a project file or a disconnected server.
+Other tools, resources and prompts keep their existing admission and discovery.
+
+For a compatible consumer, `await coordinator.collect_contributions("mcp.skills.providers")`
+returns live providers. A provider's `servers()` returns host-assigned labels;
+`bind(label)` returns the **same object** while that session and its authority
+remain current. On this object, `await list_page(cursor=None)`, `await get(uri)`
+and `await read(uri)` return complete wire-result dictionaries for `skills/list`,
+`skills/get` and `resources/read`, respectively. URIs are arguments to that
+server, not URLs fetched by the host. The provider does not expose the manager,
+credentials, arbitrary RPC, or a new model tool. Consumers own consent, manifest
+verification, cache lifetimes and any acting-window policy; discovery grants none
+of those permissions.
+
+Skills requires modern negotiation, a peer declaring both Skills and Resources,
+and a demonstrably current connection. SDK 1.x and handshake-era servers still
+work for ordinary MCP operations, but contribute no Skills. For stdio the
+binding is to one spawned process and its captured configuration. For HTTP the
+supported case is one static HTTPS endpoint (or numeric loopback HTTP) with
+fixed headers, including an explicitly configured static cookie. Bound HTTP
+operations accept uncompressed JSON replies: up to **4 MiB** for `skills/list`
+and `skills/get`, and **100 MiB** for `resources/read`. The latter allows a
+16 MiB raw skill even with base64 expansion or worst-case six-byte JSON text
+escapes, plus 4 MiB of envelope overhead. Bounds count bytes actually received,
+not `Content-Length`; correlation and connection authority are checked before
+SDK dispatch. Dynamic auth, redirects, server-issued cookies, streaming and
+legacy sessions do not provide that guarantee. Such
+traffic can disqualify Skills without being blocked for ordinary operations.
+Server definitions with unrecognized settings are not assumed safe for Skills.
+Disconnect, cleanup, or observed authority drift invalidates old handles and
+discards late results; a fresh connection must negotiate again. Neither
+transport attests to which user an upstream service associates with an
+unchanged credential. This is a **host-side connection adapter, not a Skills
+server**. The companion consumer is tracked in
+[amplifier-bundle-skills #90](https://github.com/microsoft/amplifier-bundle-skills/pull/90);
+see its [support profile](https://github.com/microsoft/amplifier-bundle-skills/blob/main/modules/tool-skills/README.md).
+Released tool-mcp alone does not supply the paired channel.
+
+This adapter profile, reviewed 2026-12-04, targets the dated **Beta** document
+[Skills working specification at `c040fe23`](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+and the [official overview](https://modelcontextprotocol.io/extensions/skills/overview),
+over base revision 2026-07-28. SEP-2640 is Final; that does not make this
+implementation full extension conformance. It transports complete result dictionaries and
+requires `resultType: "complete"`, integer `ttlMs`, and `cacheScope: "public"` or
+`"private"` on list/get/read. The SDK normalizes negative TTLs to zero. It
+neither caches results nor treats freshness as integrity. Required request
+metadata and HTTP mirrors (`Mcp-Method`, protocol version, and `Mcp-Name` for
+`resources/read`, including encoded non-ASCII URIs) are supplied by the SDK.
+Direct lookup does not require prior listing or the `skill://` scheme.
+
+Only inspected/tested **MCP SDK 2.3.0** uses the opt-in linear-time UTF-8
+stdio reader and its private SDK lifecycle helpers. Other SDK releases retain
+normal stdio without offering Skills; no second process is spawned. On 2.3.0,
+the 100 MiB frame ceiling applies only after the peer declares modern Skills
+and Resources; unnegotiated, declined and legacy traffic retains ordinary
+uncapped framing. After parsing, list/get results additionally have a 4 MiB
+canonical JSON size limit. Large reads are not reserialized for counting.
+These are wire/post-parse limits, **not RSS or peak-memory guarantees**.
+Process spawning, serialization and shielded shutdown retain SDK policy without
+changing SDK globals. Real HTTP/socket and subprocess
+regressions exercise 512-file manifests totaling exactly 16 MiB, with base64
+and worst-case escaped text, including an unlisted non-`skill://` skill.
+
+These are finite interoperability bounds, not a claim to accept arbitrarily
+large catalogs, metadata, URIs, JSON whitespace, or envelopes. A server must
+page catalogs to fit the 4 MiB page allowance; even one exceptionally large
+frontmatter/manifest can exceed it. A consumer must still enforce the raw
+16 MiB/512-file limits and all manifest, digest, frontmatter, origin, consent
+and cache rules. This adapter does not activate content, execute skill files,
+or call the optional directory-read method; dynamic entries remain data that
+the consumer may refuse. SSE replies are not supported by this static Skills
+profile, so it is not full base Streamable HTTP conformance.
+
+Optional paired-checkout integration (requires the companion consumer checkout;
+absence skips rather than proving support), from this repository:
+
+```bash
+PYTHONPATH="../amplifier-bundle-skills/modules/tool-skills:." python -m pytest tests/test_paired_skill_limits.py -q
+```
+
 ## Protocol and SDK support
 
 The MCP spec revision this module speaks is determined by the installed `mcp` SDK:

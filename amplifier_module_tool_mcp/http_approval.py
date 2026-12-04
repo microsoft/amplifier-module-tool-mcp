@@ -85,6 +85,7 @@ class HTTPApprovalGuard:
         self.configuration = digest(client._approval_configuration())
         self.session = None
         self.pending = {}
+        self.skills = None
         self.hook = self.before_send
         self.transport = AuthorizedHTTPClient(http, self)
         # This HTTP client is private to this connection. Keep existing SDK
@@ -187,6 +188,8 @@ class HTTPApprovalGuard:
             else {"exclude_unset": True}
         )
         payload = message.message.model_dump(by_alias=True, mode="json", **flags)
+        if self.skills is not None:
+            self.skills.queued(message, payload)
         if payload.get("method") != "tools/call":
             return
         call = _CALL.get()
@@ -300,6 +303,8 @@ class HTTPApprovalGuard:
     async def before_send(self, request):
         # HTTPX calls request hooks after auth, on each actual send. There is no
         # await between this check and returning to its transport dispatch.
+        if self.skills is not None:
+            self.skills.before_send(request)
         entry = self._entry(request, tagged_only=True)
         if entry is None:
             return
@@ -343,6 +348,12 @@ class AuthorizedHTTPClient:
             if isinstance(payload, dict):
                 request_id = payload.get("id")
         try:
+            skills = self.guard.skills
+            skills_entry = (
+                skills.before_auth(request, kwargs, request_id) if skills is not None else None
+            )
+            if skills_entry is not None:
+                kwargs["stream"] = True
             entry = self.guard.before_auth(request)
             if (
                 entry is not None
@@ -352,7 +363,10 @@ class AuthorizedHTTPClient:
                 raise HTTPApprovalRefused(
                     "Per-request HTTP authentication is unsupported"
                 )
-            return await self.client.send(request, **kwargs)
+            response = await self.client.send(request, **kwargs)
+            if skills_entry is not None:
+                return await skills.received(request, response, skills_entry)
+            return response
         except HTTPApprovalRefused:
             # A local refusal belongs to this RPC, not every waiter sharing the
             # connection. It neither sends nor retries the refused request. A

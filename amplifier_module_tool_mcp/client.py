@@ -41,6 +41,7 @@ from .client_options import (
     session_timeout_kwargs,
     validate_options,
 )
+from .skills_provider import BoundSkills, negotiated, session_options
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class MCPClient:
         inherit_environment: bool = True,
         discovery: Literal["all", "tools"] = "all",
         read_timeout_seconds: float | None = None,
+        offer_skills: bool = False,
     ):
         """
         Initialize MCP client.
@@ -103,16 +105,21 @@ class MCPClient:
             inherit_environment: Merge parent values; False blanks SDK default values
             discovery: Discover all capabilities (default), or only paginated tools
             read_timeout_seconds: Optional positive SDK session read timeout
+            offer_skills: Offer Skills on this host-admitted connection
         """
         validate_options(discovery, read_timeout_seconds)
         if type(inherit_environment) is not bool:
             raise ValueError("MCP inherit_environment must be a boolean")
+        if type(offer_skills) is not bool:
+            raise ValueError("MCP offer_skills must be a boolean")
         if cwd is not None and not Path(cwd).is_absolute():
             raise ValueError("MCP cwd must be an absolute path")
         self.cwd = str(cwd) if cwd is not None else None
         self.inherit_environment = inherit_environment
         self.discovery = discovery
         self.read_timeout_seconds = read_timeout_seconds
+        self._offer_skills = offer_skills
+        self._skills: BoundSkills | None = None
         self.server_name = server_name
         self.command = command
         self.args = args
@@ -269,8 +276,20 @@ class MCPClient:
                 )
 
             try:
+                skills_options = session_options(self._offer_skills)
+                transport = stdio_client
+                has_skills = False
+                transport_options = {}
+                if skills_options:
+                    from .stdio_skills import available, skills_stdio_client
+
+                    if available():
+                        transport = skills_stdio_client
+                        transport_options["eligible"] = lambda: has_skills
+                    else:
+                        skills_options = {}
                 # Enter stdio_client context - stays in THIS task
-                async with stdio_client(server_params, errlog=log_file) as (
+                async with transport(server_params, errlog=log_file, **transport_options) as (
                     read,
                     write,
                 ):
@@ -283,6 +302,7 @@ class MCPClient:
                     session_kwargs: dict[str, Any] = {
                         "client_info": build_client_info(),
                         **session_timeout_kwargs(self.read_timeout_seconds),
+                        **skills_options,
                     }
                     if self._log_level is not None and supports_log_level_kwarg():
                         session_kwargs["log_level"] = self._log_level
@@ -300,7 +320,8 @@ class MCPClient:
 
                         # Store session and signal ready
                         self.session = session
-                        await self._discover_capabilities()
+                        has_skills = negotiated(session, skills_options)
+                        await self._discover_capabilities(skills_peer=has_skills)
                         self._state = ConnectionState.CONNECTED
                         self._approval_connection = ConnectionBinding(self, session, configuration, {
                             "transport": "stdio", "server": self.server_name,
@@ -310,6 +331,16 @@ class MCPClient:
                             **({"client_options": configuration["client_options"]}
                                if "client_options" in configuration else {}),
                         })
+                        if has_skills:
+                            binding = self._approval_connection
+
+                            def current() -> bool:
+                                # Reuse the existing captured spawn/config check.
+                                binding.describe(self._approval_configuration())
+                                return (not self._shutdown_event.is_set()
+                                        and session.protocol_version == binding.protocol)
+
+                            self._skills = BoundSkills(session, current, self.read_timeout_seconds)
                         self._circuit_breaker.record_success()
                         self._last_error = None
                         self._ready_event.set()
@@ -375,6 +406,9 @@ class MCPClient:
 
         finally:
             # Clear state
+            if self._skills is not None:
+                self._skills._revoke()
+            self._skills = None
             self.session = None
             self._approval_connection = None
             self._state = ConnectionState.DISCONNECTED
@@ -549,7 +583,7 @@ class MCPClient:
             _call, f"call tool {tool_name} on {self.server_name}"
         )
 
-    async def _discover_capabilities(self) -> None:
+    async def _discover_capabilities(self, *, skills_peer: bool = False) -> None:
         """Discover tools, resources, and prompts from server.
 
         Delegates to `amplifier_module_tool_mcp.discovery`, which follows
@@ -560,15 +594,21 @@ class MCPClient:
         if not self.session:
             return
 
-        self.tools = await discover_tools(self.session)
+        # A Skills + Resources server need not implement tools or prompts.
+        caps = self.session.server_capabilities if skills_peer else None
+        self.tools = (
+            [] if caps is not None and caps.tools is None
+            else await discover_tools(self.session)
+        )
         if self.discovery == "tools":
             self.resources, self.prompts = [], []
             return
         self.resources = await discover_resources(
             self.session, server_name=self.server_name
         )
-        self.prompts = await discover_prompts(
-            self.session, server_name=self.server_name
+        self.prompts = (
+            [] if caps is not None and caps.prompts is None
+            else await discover_prompts(self.session, server_name=self.server_name)
         )
 
     async def read_resource(self, uri: str) -> Any:
