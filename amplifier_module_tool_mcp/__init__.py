@@ -95,6 +95,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
 
         if ephemeral is not None:
             coordinator.register_capability("mcp.ephemeral_ready", sorted(ephemeral))
+        manager.events.start(manager.clients, coordinator)
     except BaseException:
         await cleanup()
         raise

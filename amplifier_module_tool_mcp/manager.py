@@ -9,6 +9,7 @@ from typing import Any
 from amplifier_module_tool_mcp.client import MCPClient
 from amplifier_module_tool_mcp.config import MCPConfig, MCPServerConfig
 from amplifier_module_tool_mcp.content_utils import DEFAULT_MAX_CONTENT_SIZE
+from amplifier_module_tool_mcp.event_runtime import EventRuntime
 from amplifier_module_tool_mcp.prompt_wrapper import MCPPromptWrapper
 from amplifier_module_tool_mcp.resource_wrapper import MCPResourceWrapper
 from amplifier_module_tool_mcp.streamable_http_client import MCPStreamableHTTPClient
@@ -38,6 +39,7 @@ class MCPManager:
             coordinator: Amplifier coordinator instance for hooks
         """
         self.config = MCPConfig(config)
+        self.events = EventRuntime(config)
         self.coordinator = coordinator
         self.clients: dict[str, MCPClient | MCPStreamableHTTPClient] = {}
         self.tools: dict[str, MCPToolWrapper] = {}
@@ -208,6 +210,7 @@ class MCPManager:
             env,
             verbose_servers=self.verbose_servers,
             server_log_dir=self.server_log_dir,
+            **self._event_options(server_name, server_config, ephemeral),
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
@@ -233,9 +236,17 @@ class MCPManager:
         # Create and connect client
         client = MCPStreamableHTTPClient(
             server_name, url, headers,
+            **self._event_options(server_name, server_config, ephemeral),
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
+
+    def _event_options(self, name: str, config: dict, ephemeral: bool) -> dict:
+        # The subscription and endpoint must come from trusted module config.
+        # A same-named fallback file/ephemeral attachment is not that endpoint.
+        if name in self.events.servers and not ephemeral and getattr(config, "source", None) == "inline":
+            return {"events_enabled": True}
+        return {}
 
     async def _connect_client(
         self, server_name: str, client: MCPClient | MCPStreamableHTTPClient
@@ -309,6 +320,7 @@ class MCPManager:
         # A wrapper retained by a previous session must not reopen its transport.
         for client in self.clients.values():
             client.retire()
+        await self.events.stop()
 
         # Disconnect all servers in parallel
         await asyncio.gather(

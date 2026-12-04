@@ -85,6 +85,7 @@ class HTTPApprovalGuard:
         self.configuration = digest(client._approval_configuration())
         self.session = None
         self.pending = {}
+        self.events = None
         self.hook = self.before_send
         self.transport = AuthorizedHTTPClient(http, self)
         # This HTTP client is private to this connection. Keep existing SDK
@@ -187,6 +188,8 @@ class HTTPApprovalGuard:
             else {"exclude_unset": True}
         )
         payload = message.message.model_dump(by_alias=True, mode="json", **flags)
+        if self.events is not None:
+            self.events.queued(message, payload)
         if payload.get("method") != "tools/call":
             return
         call = _CALL.get()
@@ -292,6 +295,8 @@ class HTTPApprovalGuard:
     def before_auth(self, request):
         # Refuse a substituted auth flow before it can itself do I/O. The final
         # request hook still checks the post-auth wire request, including cookies.
+        if self.events is not None:
+            self.events.before_auth(request)
         entry = self._entry(request)
         if entry is not None:
             request.extensions[_REQUEST_APPROVAL] = entry
@@ -300,6 +305,8 @@ class HTTPApprovalGuard:
     async def before_send(self, request):
         # HTTPX calls request hooks after auth, on each actual send. There is no
         # await between this check and returning to its transport dispatch.
+        if self.events is not None:
+            self.events.before_send(request)
         entry = self._entry(request, tagged_only=True)
         if entry is None:
             return
@@ -352,7 +359,16 @@ class AuthorizedHTTPClient:
                 raise HTTPApprovalRefused(
                     "Per-request HTTP authentication is unsupported"
                 )
-            return await self.client.send(request, **kwargs)
+            if self.guard.events is not None:
+                if kwargs.get("auth") is not None:
+                    self.guard.events.refuse()
+                # Never let the SDK's redirect policy or an auth challenge
+                # create a second request outside this exact queued authority.
+                kwargs.update(auth=None, follow_redirects=False, stream=True)
+            response = await self.client.send(request, **kwargs)
+            if self.guard.events is not None:
+                response = await self.guard.events.received(request, response)
+            return response
         except HTTPApprovalRefused:
             # A local refusal belongs to this RPC, not every waiter sharing the
             # connection. It neither sends nor retries the refused request. A
@@ -378,6 +394,9 @@ class AuthorizedHTTPClient:
                 },
                 extensions={"mcp.local_approval_refusal": True},
             )
+        finally:
+            if self.guard.events is not None:
+                self.guard.events.finished(request_id)
 
     @asynccontextmanager
     async def stream(self, method, url, **kwargs):

@@ -41,6 +41,7 @@ from .client_options import (
     session_timeout_kwargs,
     validate_options,
 )
+from .event_protocol import StdioEventSession, declares_events, event_session_options
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class MCPClient:
         inherit_environment: bool = True,
         discovery: Literal["all", "tools"] = "all",
         read_timeout_seconds: float | None = None,
+        events_enabled: bool = False,
     ):
         """
         Initialize MCP client.
@@ -103,8 +105,11 @@ class MCPClient:
             inherit_environment: Merge parent values; False blanks SDK default values
             discovery: Discover all capabilities (default), or only paginated tools
             read_timeout_seconds: Optional positive SDK session read timeout
+            events_enabled: Offer Events on this connection; does not start polling
         """
         validate_options(discovery, read_timeout_seconds)
+        if type(events_enabled) is not bool:
+            raise ValueError("MCP events_enabled must be a boolean")
         if type(inherit_environment) is not bool:
             raise ValueError("MCP inherit_environment must be a boolean")
         if cwd is not None and not Path(cwd).is_absolute():
@@ -113,6 +118,8 @@ class MCPClient:
         self.inherit_environment = inherit_environment
         self.discovery = discovery
         self.read_timeout_seconds = read_timeout_seconds
+        self.events_enabled = events_enabled
+        self._events_negotiated = False
         self.server_name = server_name
         self.command = command
         self.args = args
@@ -211,6 +218,8 @@ class MCPClient:
         configuration = {"server": self.server_name, "command": self.command,
                          "arguments": self.args, "environment": self.env}
         options = configuration_options(self.discovery, self.read_timeout_seconds)
+        if self.events_enabled:
+            options["events_enabled"] = True
         if self.cwd is not None:
             options["cwd"] = self.cwd
         if not self.inherit_environment:
@@ -223,6 +232,9 @@ class MCPClient:
         if self._approval_connection is None:
             raise ValueError("The MCP connection has no captured approval binding")
         return self._approval_connection.describe(self._approval_configuration())
+
+    def bind_events(self) -> StdioEventSession:
+        return StdioEventSession(self)
 
     def approval_scope(self, expected, tool_name, arguments, *, is_current=None):
         return bind(self, expected, tool_name, arguments, is_current=is_current)
@@ -283,6 +295,7 @@ class MCPClient:
                     session_kwargs: dict[str, Any] = {
                         "client_info": build_client_info(),
                         **session_timeout_kwargs(self.read_timeout_seconds),
+                        **event_session_options(self.events_enabled),
                     }
                     if self._log_level is not None and supports_log_level_kwarg():
                         session_kwargs["log_level"] = self._log_level
@@ -296,6 +309,9 @@ class MCPClient:
                         # initialize() and logs that degradation once.
                         self._protocol_version = await negotiate(
                             session, server_name=self.server_name
+                        )
+                        self._events_negotiated = "extensions" in session_kwargs and declares_events(
+                            session, self._protocol_version
                         )
 
                         # Store session and signal ready
@@ -376,6 +392,7 @@ class MCPClient:
         finally:
             # Clear state
             self.session = None
+            self._events_negotiated = False
             self._approval_connection = None
             self._state = ConnectionState.DISCONNECTED
             logger.debug(f"Connection task for '{self.server_name}' completed")
@@ -560,15 +577,21 @@ class MCPClient:
         if not self.session:
             return
 
-        self.tools = await discover_tools(self.session)
+        # Events-only peers need not offer tools, resources or prompts.
+        caps = self.session.server_capabilities if self._events_negotiated else None
+        self.tools = (
+            await discover_tools(self.session) if caps is None or caps.tools is not None else []
+        )
         if self.discovery == "tools":
             self.resources, self.prompts = [], []
             return
-        self.resources = await discover_resources(
-            self.session, server_name=self.server_name
+        self.resources = (
+            await discover_resources(self.session, server_name=self.server_name)
+            if caps is None or caps.resources is not None else []
         )
-        self.prompts = await discover_prompts(
-            self.session, server_name=self.server_name
+        self.prompts = (
+            await discover_prompts(self.session, server_name=self.server_name)
+            if caps is None or caps.prompts is not None else []
         )
 
     async def read_resource(self, uri: str) -> Any:
