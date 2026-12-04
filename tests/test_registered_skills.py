@@ -1,7 +1,9 @@
 """Real Core registry + released SDK + local stdio peer, without a consumer or network."""
 
 import asyncio
+import base64
 import copy
+import hashlib
 import inspect
 import json
 import os
@@ -14,6 +16,15 @@ from amplifier_core import ModuleCoordinator
 from mcp import ClientSession
 
 from amplifier_module_tool_mcp import mount
+
+from .fixtures.stdio_skills import (
+    BOUNDARY_FILE,
+    BOUNDARY_TEXT,
+    BOUNDARY_URI,
+    METADATA_CASES,
+    SKILL_BYTES,
+    boundary_content,
+)
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(15)]
 CHANNEL = "mcp.skills.providers"
@@ -296,3 +307,195 @@ async def test_remount_same_label_never_revives_old_handles(tmp_path):
         assert (await provider.bind("docs").get(URI))["skill"]["uri"] == URI
         for path in (tmp_path, replacement):
             check_wire(path, lazy=False)
+
+
+@modern_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("mode", ["text", "blob"])
+async def test_stdio_full_16mib_512_file_unlisted_skill(tmp_path, mode):
+    """Actual subprocess pipes, no SDK patch; decoded bytes must be intact."""
+    coordinator = ObservedCoordinator()
+    async with mounted(coordinator, config_for(tmp_path, {"docs": f"boundary-{mode}"})):
+        provider = await provider_from(coordinator)
+        bound = provider.bind("docs")
+        assert (await bound.list_page())["skills"] == []
+        entry = (await bound.get(BOUNDARY_URI))["skill"]
+        assert len(entry["resources"]) == 512
+        assert sum(item["size"] for item in entry["resources"]) == SKILL_BYTES
+        assert (await bound.read(BOUNDARY_URI))["contents"][0]["text"] == BOUNDARY_TEXT
+        result = await bound.read(BOUNDARY_FILE)
+        content = result["contents"][0]
+        raw = (
+            base64.b64decode(content["blob"], validate=True) if mode == "blob"
+            else content["text"].encode()
+        )
+        expected = next(item for item in entry["resources"] if item["uri"] == BOUNDARY_FILE)
+        assert len(raw) == expected["size"] == len(boundary_content(mode))
+        assert "sha256:" + hashlib.sha256(raw).hexdigest() == expected["digest"]
+        wire_bytes = max(
+            row["wire_bytes"] for row in trace_at(tmp_path)
+            if row.get("rpc_method") == "resources/read"
+        )
+        assert wire_bytes > len(raw) * (6 if mode == "text" else 4 / 3)
+        assert result["cacheScope"] == "private" and type(result["ttlMs"]) is int
+        assert (await bound.read("fixture://docs/unlisted/empty-509"))["contents"][0]["text"] == ""
+        await ordinary_primitives(coordinator)
+        assert bound is provider.bind("docs")
+
+
+@modern_only
+@pytest.mark.parametrize("method,mutation", METADATA_CASES)
+async def test_stdio_requires_complete_typed_cache_metadata(tmp_path, method, mutation):
+    coordinator = ObservedCoordinator()
+    config = config_for(tmp_path, {"docs": "modern"})
+    config["servers"]["docs"]["args"].append(json.dumps({"method": method, **mutation}))
+    async with mounted(coordinator, config):
+        bound = (await provider_from(coordinator)).bind("docs")
+        operation = {
+            "skills/list": bound.list_page,
+            "skills/get": lambda: bound.get(URI),
+            "resources/read": lambda: bound.read(URI),
+        }[method]
+        with pytest.raises(ValueError, match="MCP Skills"):
+            await operation()
+        assert bound._current()
+        # A malformed Skills result does not obstruct unrelated ordinary I/O.
+        tool = coordinator.get("tools", "mcp_docs_echo")
+        assert (await tool.execute({"message": "ordinary"})).success
+
+
+@modern_only
+async def test_skills_stdio_framing_is_bounded_and_handles_split_utf8(monkeypatch):
+    from amplifier_module_tool_mcp import stdio_skills
+
+    class Fragments:
+        def __init__(self, chunks):
+            self.chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self.chunks:
+                yield chunk
+
+    line = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": {"text": "résumé"}},
+        ensure_ascii=False,
+    ).encode()
+    monkeypatch.setattr(stdio_skills, "MAX_READ_JSON_BYTES", len(line))
+    # Single-byte chunks exercise UTF-8 splits; two lines in one chunk exercise
+    # leftover framing without coalescing/backpressure changes.
+    chunks = [line[i:i + 1] for i in range(len(line))]
+    chunks.extend([b"\n" + line + b"\n"])
+    results = [item async for item in stdio_skills.framed_messages(Fragments(chunks), lambda: True)]
+    assert len(results) == 2
+    assert all(item.message.result == {"text": "résumé"} for item in results)
+    with pytest.raises(ValueError, match="envelope size"):
+        _ = [
+            item async for item in stdio_skills.framed_messages(
+                Fragments([line, b" \n"]), lambda: True
+            )
+        ]
+    invalid = [
+        item async for item in stdio_skills.framed_messages(Fragments([b"invalid\n"]))
+    ]
+    assert len(invalid) == 1 and isinstance(invalid[0], ValueError)
+    assert str(invalid[0]) == "Invalid MCP stdio message"
+
+
+@modern_only
+async def test_unknown_stdio_lifecycle_retains_ordinary_without_skills(tmp_path, monkeypatch):
+    from amplifier_module_tool_mcp import stdio_skills
+
+    monkeypatch.setattr(stdio_skills, "available", lambda: False)
+    coordinator = ObservedCoordinator()
+    async with mounted(coordinator, config_for(tmp_path, {"docs": "modern"})):
+        assert await coordinator.collect_contributions(CHANNEL) == []
+        await ordinary_primitives(coordinator)
+        check_wire(tmp_path, offered=False)
+
+
+@modern_only
+@pytest.mark.parametrize("profile", ["no-skills", "no-resources", "legacy"])
+async def test_offered_stdio_without_declaration_keeps_ordinary_unbounded(tmp_path, monkeypatch, profile):
+    from amplifier_module_tool_mcp import stdio_skills
+
+    # Even discovery/handshake replies exceed this deliberately tiny cap.
+    monkeypatch.setattr(stdio_skills, "MAX_READ_JSON_BYTES", 32)
+    coordinator = ObservedCoordinator()
+    async with mounted(coordinator, config_for(tmp_path, {"docs": profile})):
+        assert await coordinator.collect_contributions(CHANNEL) == []
+        tool = coordinator.get("tools", "mcp_docs_echo")
+        result = await tool.execute({"message": "x" * 8192})
+        assert result.success and "x" * 8192 in result.output["content"]
+        check_wire(tmp_path, legacy=profile == "legacy")
+    assert_one_process_gone(tmp_path)
+
+
+def assert_one_process_gone(tmp_path):
+    spawns = [row for row in trace_at(tmp_path) if row.get("event") == "spawn"]
+    assert len(spawns) == 1
+    if os.name == "posix":
+        with pytest.raises(ProcessLookupError):
+            os.kill(spawns[0]["pid"], 0)
+
+
+@modern_only
+async def test_negotiated_stdio_enforces_read_wire_cap(tmp_path, monkeypatch):
+    from amplifier_module_tool_mcp import stdio_skills
+
+    coordinator = ObservedCoordinator()
+    async with mounted(coordinator, config_for(tmp_path, {"docs": "modern"})):
+        bound = (await provider_from(coordinator)).bind("docs")
+        monkeypatch.setattr(stdio_skills, "MAX_READ_JSON_BYTES", 32)
+        with pytest.raises(ValueError, match="MCP Skills"):
+            await bound.read(URI)
+    assert_one_process_gone(tmp_path)
+
+
+@modern_only
+@pytest.mark.parametrize("release", ["2.2.0", "2.3.1", "3.0.0"])
+async def test_unverified_sdk_release_uses_normal_stdio_once(tmp_path, monkeypatch, release):
+    from amplifier_module_tool_mcp import stdio_skills
+
+    monkeypatch.setattr(stdio_skills, "version", lambda _: release)
+    assert not stdio_skills.available()
+    coordinator = ObservedCoordinator()
+    async with mounted(coordinator, config_for(tmp_path, {"docs": "modern"})):
+        assert await coordinator.collect_contributions(CHANNEL) == []
+        await ordinary_primitives(coordinator)
+        check_wire(tmp_path, offered=False)
+    assert_one_process_gone(tmp_path)
+
+
+@modern_only
+@pytest.mark.parametrize("phase", ["negotiation", "read"])
+async def test_actual_offered_stdio_cancellation_joins_process(tmp_path, phase):
+    from amplifier_module_tool_mcp.client import MCPClient
+
+    method = "server/discover" if phase == "negotiation" else "resources/read"
+    server = config_for(tmp_path, {"docs": "modern"})["servers"]["docs"]
+    server["args"].append(json.dumps({"delay": method, "method": "unused"}))
+    client = MCPClient("docs", **server, offer_skills=True, verbose_servers=True)
+
+    async def wait_for_request():
+        while not (tmp_path / "docs.jsonl").exists() or not requests(tmp_path, method):
+            await asyncio.sleep(0.01)
+
+    task = None
+    try:
+        if phase == "negotiation":
+            task = asyncio.create_task(client.connect())
+        else:
+            await client.connect()
+            assert client._skills is not None
+            task = asyncio.create_task(client._skills.read(URI))
+        await asyncio.wait_for(wait_for_request(), 3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 6)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(client.disconnect(), 6)
+    assert client.session is None and client._skills is None
+    assert_one_process_gone(tmp_path)

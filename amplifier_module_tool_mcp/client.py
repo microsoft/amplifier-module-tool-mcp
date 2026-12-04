@@ -276,8 +276,20 @@ class MCPClient:
                 )
 
             try:
+                skills_options = session_options(self._offer_skills)
+                transport = stdio_client
+                has_skills = False
+                transport_options = {}
+                if skills_options:
+                    from .stdio_skills import available, skills_stdio_client
+
+                    if available():
+                        transport = skills_stdio_client
+                        transport_options["eligible"] = lambda: has_skills
+                    else:
+                        skills_options = {}
                 # Enter stdio_client context - stays in THIS task
-                async with stdio_client(server_params, errlog=log_file) as (
+                async with transport(server_params, errlog=log_file, **transport_options) as (
                     read,
                     write,
                 ):
@@ -287,7 +299,6 @@ class MCPClient:
                     # `log_level` is only accepted by mcp>=2.0 -- pass it
                     # only when supported and a level has been requested via
                     # a prior set_logging_level() call.
-                    skills_options = session_options(self._offer_skills)
                     session_kwargs: dict[str, Any] = {
                         "client_info": build_client_info(),
                         **session_timeout_kwargs(self.read_timeout_seconds),

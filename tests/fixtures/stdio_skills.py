@@ -1,5 +1,6 @@
 """Finite, dependency-free MCP peer; only synthetic data and a test-owned trace."""
 
+import base64
 import hashlib
 import json
 import os
@@ -54,6 +55,86 @@ LISTS = {
     "prompts/list": {"prompts": [PROMPT]},
 }
 COMPLETE = {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+BOUNDARY_URI = "fixture://docs/unlisted/SKILL.md"
+BOUNDARY_FILE = "fixture://docs/unlisted/payload"
+SKILL_BYTES = 16 * 1024 * 1024
+BOUNDARY_TEXT = "---\nname: unlisted\ndescription: Synthetic boundary fixture.\n---\n"
+BAD_METADATA = [
+    {"field": "resultType", "delete": True},
+    {"field": "resultType", "value": "input_required"},
+    {"field": "ttlMs", "delete": True},
+    {"field": "ttlMs", "value": None},
+    {"field": "ttlMs", "value": True},
+    {"field": "ttlMs", "value": "100"},
+    {"field": "ttlMs", "value": 1.0},
+    {"field": "ttlMs", "value": 1.5},
+    {"field": "cacheScope", "delete": True},
+    {"field": "cacheScope", "value": None},
+    {"field": "cacheScope", "value": True},
+    {"field": "cacheScope", "value": "shared"},
+    {"field": "_meta", "value": None},
+    {"field": "_meta", "value": []},
+]
+# Exercise the shared validator's full type matrix once per transport, plus
+# required-field checks on the other methods instead of a three-way product.
+METADATA_CASES = [
+    (method, mutation)
+    for method in ("skills/list", "skills/get", "resources/read")
+    for mutation in BAD_METADATA
+    if method == "skills/get" or mutation.get("delete")
+]
+
+
+def boundary_content(mode):
+    size = SKILL_BYTES - len(BOUNDARY_TEXT.encode())
+    return b"\xff" * size if mode == "blob" else b"\x01" * size
+
+
+def boundary_entry(mode):
+    files = {
+        BOUNDARY_URI: BOUNDARY_TEXT.encode(),
+        BOUNDARY_FILE: boundary_content(mode),
+        **{f"fixture://docs/unlisted/empty-{n}": b"" for n in range(510)},
+    }
+    return {
+        "uri": BOUNDARY_URI,
+        "frontmatter": {"name": "unlisted", "description": "Synthetic boundary fixture."},
+        "resources": [
+            {"uri": uri, "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+            for uri, raw in files.items()
+        ],
+    }
+
+
+def boundary_reply(method, params, mode):
+    uri = params.get("uri")
+    if method == "skills/list":
+        return {"skills": []}  # Direct lookup is independent of enumeration/scheme.
+    if method == "skills/get" and uri == BOUNDARY_URI:
+        return {"skill": boundary_entry(mode)}
+    if method == "resources/read":
+        if uri == BOUNDARY_URI:
+            return resource(uri, BOUNDARY_TEXT)
+        if uri in {f"fixture://docs/unlisted/empty-{n}" for n in range(510)}:
+            return resource(uri, "", "text/plain")
+        if uri == BOUNDARY_FILE:
+            raw = boundary_content(mode)
+            content = {"uri": uri, "mimeType": "application/octet-stream"}
+            content.update(
+                {"blob": base64.b64encode(raw).decode()} if mode == "blob"
+                else {"text": raw.decode()}
+            )
+            return {"contents": [content]}
+    raise ValueError("unknown fixture resource or skill")
+
+
+def check_metadata(params):
+    meta = params["_meta"]
+    assert meta["io.modelcontextprotocol/protocolVersion"] == VERSION
+    info = meta["io.modelcontextprotocol/clientInfo"]
+    assert info["name"] == "amplifier-module-tool-mcp"
+    assert isinstance(info["version"], str) and info["version"]
+    assert isinstance(meta[CLIENT_CAPS], dict)
 
 
 def resource(uri, text, mime="text/markdown"):
@@ -61,6 +142,8 @@ def resource(uri, text, mime="text/markdown"):
 
 
 def reply(method, params, profile):
+    if profile != "legacy":
+        check_metadata(params)
     capabilities = {"tools": {}, "prompts": {}}
     if profile != "no-resources":
         capabilities["resources"] = {}
@@ -95,8 +178,10 @@ def reply(method, params, profile):
         return resource(uri, "ordinary resource", "text/plain")
     if method in {"skills/list", "skills/get", "resources/read"}:
         offered = meta.get(CLIENT_CAPS, {}).get("extensions", {})
-        if profile != "modern" or SKILLS not in offered:
+        if profile not in {"modern", "boundary-text", "boundary-blob"} or SKILLS not in offered:
             raise ValueError("Skills unavailable or not declared by client")
+        if profile.startswith("boundary-"):
+            return boundary_reply(method, params, profile.removeprefix("boundary-"))
         if method == "skills/list":
             pages = {
                 None: {"skills": [], "nextCursor": "page-two"},
@@ -108,14 +193,17 @@ def reply(method, params, profile):
             return {"skill": ENTRY}
         if method == "resources/read" and uri in FILES:
             return resource(uri, FILES[uri])
+        if method in {"skills/get", "resources/read"}:
+            raise ValueError("unknown fixture resource or skill")
     raise LookupError("unsupported fixture method")
 
 
 def main():
     trace_path, profile = Path(sys.argv[1]), sys.argv[2]
-    if profile not in {"modern", "no-skills", "no-resources", "legacy"}:
+    if profile not in {"modern", "no-skills", "no-resources", "legacy", "boundary-text", "boundary-blob"}:
         raise ValueError("unknown fixture profile")
-    backstop = threading.Timer(20, lambda: os._exit(2))
+    mutation = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None
+    backstop = threading.Timer(60, lambda: os._exit(2))
     backstop.daemon = True
     backstop.start()
     # Append mode exposes extra spawns; record no full params or response data.
@@ -138,6 +226,8 @@ def main():
                 if caps is not None:
                     row["offer"] = caps.get("extensions", {}).get(SKILLS)
                 record(**row)
+                if mutation and method == mutation.get("delay"):
+                    threading.Event().wait(60)
                 if "id" not in request:
                     continue
                 response = {"jsonrpc": "2.0", "id": request["id"]}
@@ -146,10 +236,17 @@ def main():
                     response["result"] = (
                         result if profile == "legacy" else {**COMPLETE, **result}
                     )
+                    if mutation and method == mutation["method"]:
+                        if mutation.get("delete"):
+                            response["result"].pop(mutation["field"], None)
+                        else:
+                            response["result"][mutation["field"]] = mutation["value"]
                 except (LookupError, ValueError) as exc:
                     code = -32601 if isinstance(exc, LookupError) else -32602
                     response["error"] = {"code": code, "message": str(exc)}
-                print(json.dumps(response), flush=True)
+                wire = json.dumps(response)
+                record(event="reply", rpc_method=method, wire_bytes=len(wire.encode()))
+                print(wire, flush=True)
         finally:
             record(event="exit")
             backstop.cancel()

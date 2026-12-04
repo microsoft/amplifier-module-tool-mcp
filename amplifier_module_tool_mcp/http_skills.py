@@ -13,12 +13,13 @@ from ipaddress import ip_address
 from .approval_binding import digest
 from .http_approval import HTTPApprovalRefused, _wire
 from .sdk_compat import is_modern_protocol_version
+from .skills_provider import MAX_METADATA_JSON_BYTES, result_byte_limit
 
 _CALL = ContextVar("mcp_http_skills_call", default=None)
 _TAG = "amplifier.mcp.skills_send"
 _METHODS = ("skills/list", "skills/get", "resources/read")
 _MAX_OUTSTANDING = 128
-MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024
+MAX_HTTP_JSON_BYTES = MAX_METADATA_JSON_BYTES
 _VARIABLE_HEADERS = {
     "accept", "accept-encoding", "content-type", "content-length",
     "mcp-method", "mcp-name", "mcp-protocol-version",
@@ -33,6 +34,7 @@ class _Invocation:
     sent: bool = False
     active: bool = True
     received: bool = False
+    byte_limit: int = MAX_HTTP_JSON_BYTES
 
 
 class HTTPSkillsObserver:
@@ -205,6 +207,7 @@ class HTTPSkillsObserver:
             "POST", self.client.url, json=payload, headers=headers,
         ))
         invocation.request_id = request_id
+        invocation.byte_limit = result_byte_limit(payload["method"])
         self.pending[request_id] = invocation
 
     def before_auth(self, request, kwargs, request_id):
@@ -272,7 +275,7 @@ class HTTPSkillsObserver:
             body = bytearray()
             async with aclosing(response.aiter_bytes(chunk_size=64 * 1024)) as chunks:
                 async for chunk in chunks:
-                    if len(body) + len(chunk) > MAX_HTTP_JSON_BYTES:
+                    if len(body) + len(chunk) > entry.byte_limit:
                         self.refuse()
                     body.extend(chunk)
             payload = json.loads(body)

@@ -1,7 +1,9 @@
 """HTTP Skills: real SDK/loopback HTTP and finite forced-race regressions."""
 
 import asyncio
+import base64
 import gzip
+import hashlib
 import json
 from contextlib import asynccontextmanager
 from importlib.metadata import version
@@ -18,12 +20,52 @@ from amplifier_module_tool_mcp.http_skills import (
 )
 from amplifier_module_tool_mcp.skills_provider import SKILLS
 
+from .fixtures.stdio_skills import (
+    BOUNDARY_FILE,
+    BOUNDARY_TEXT,
+    BOUNDARY_URI,
+    METADATA_CASES,
+    SKILL_BYTES,
+    boundary_content,
+    boundary_reply,
+    check_metadata,
+)
+
 MODERN = int(version("mcp").split(".")[0]) >= 2
 httpx = sdk_http.httpx2 if MODERN else sdk_http.httpx
 modern_only = pytest.mark.skipif(not MODERN, reason="Skills needs SDK extensions")
 pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(10)]
 URI = "skill://demo/SKILL.md"
+TEXT = "---\nname: demo\ndescription: Synthetic demo.\n---\n# Demo"
 ENDPOINT = "https://skills.test/mcp?tenant=one"
+
+
+def check_http_request(body, headers):
+    check_metadata(body["params"])
+    assert headers["mcp-method"] == body["method"]
+    assert headers["mcp-protocol-version"] == "2026-07-28"
+    assert {"application/json", "text/event-stream"} <= {
+        value.strip() for value in headers["accept"].split(",")
+    }
+    if body["method"] in ("resources/read", "tools/call", "prompts/get"):
+        value = headers["mcp-name"]
+        if value.startswith("=?base64?") and value.endswith("?="):
+            value = base64.b64decode(value[9:-2], validate=True).decode()
+        key = "uri" if body["method"] == "resources/read" else "name"
+        assert value == body["params"][key]
+    else:
+        assert "mcp-name" not in headers
+
+
+def skill_entry():
+    return {
+        "uri": URI,
+        "frontmatter": {"name": "demo", "description": "Synthetic demo."},
+        "resources": [{
+            "uri": URI, "size": len(TEXT.encode()),
+            "digest": "sha256:" + hashlib.sha256(TEXT.encode()).hexdigest(),
+        }],
+    }
 
 
 def envelope(body, *, legacy=False, extension_only=False, declarations=None):
@@ -56,11 +98,11 @@ def envelope(body, *, legacy=False, extension_only=False, declarations=None):
     elif method in ("tools/list", "resources/list", "prompts/list"):
         result = {method.split("/")[0]: []}
     elif method == "skills/list":
-        result = {"skills": [{"uri": URI, "name": "Demo"}], "nextCursor": "next"}
+        result = {"skills": [skill_entry()], "nextCursor": "next"}
     elif method == "skills/get":
-        result = {"skill": {"uri": URI, "name": "Demo"}}
+        result = {"skill": skill_entry()}
     elif method == "resources/read":
-        result = {"contents": [{"uri": URI, "mimeType": "text/markdown", "text": "# Demo"}]}
+        result = {"contents": [{"uri": body["params"]["uri"], "mimeType": "text/markdown", "text": TEXT}]}
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": "ordinary"}], "isError": False}
     else:
@@ -101,6 +143,8 @@ def connection(monkeypatch):
             if request.method != "POST":
                 return httpx.Response(405)
             body = json.loads(request.content)
+            if not legacy and MODERN and "_meta" in body.get("params", {}):
+                check_http_request(body, request.headers)
             state.calls.append((str(request.url), body, dict(request.headers)))
             response = envelope(
                 body, legacy=legacy, extension_only=extension_only,
@@ -160,10 +204,11 @@ def connection(monkeypatch):
     return connect
 
 
-@modern_only
-@pytest.mark.parametrize("discovery", ["all", "tools"])
-async def test_real_loopback_extension_only_happy_path(discovery):
+@asynccontextmanager
+async def real_connection(discovery="all", responder=None):
     calls, writers = [], set()
+    wire_sizes = []
+    failures = []
 
     async def serve(reader, writer):
         writers.add(writer)
@@ -173,8 +218,14 @@ async def test_real_loopback_extension_only_happy_path(discovery):
                 lines = raw.decode("latin1").split("\r\n")
                 headers = dict(line.split(": ", 1) for line in lines[1:] if ": " in line)
                 body = json.loads(await reader.readexactly(int(headers["Content-Length"])))
-                calls.append((lines[0], body, {k.lower(): v for k, v in headers.items()}))
-                reply = json.dumps(envelope(body, extension_only=True)).encode()
+                headers = {k.lower(): v for k, v in headers.items()}
+                check_http_request(body, headers)
+                calls.append((lines[0], body, headers))
+                response = envelope(body, extension_only=True)
+                if responder is not None:
+                    responder(body, response)
+                reply = json.dumps(response).encode()
+                wire_sizes.append((body["method"], len(reply)))
                 writer.write(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                     + f"Content-Length: {len(reply)}\r\n\r\n".encode() + reply
@@ -182,6 +233,8 @@ async def test_real_loopback_extension_only_happy_path(discovery):
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
+        except Exception as exc:  # noqa: BLE001 -- surface server-task failures in the test.
+            failures.append(exc)
         finally:
             writer.close()
             await writer.wait_closed()
@@ -192,17 +245,32 @@ async def test_real_loopback_extension_only_happy_path(discovery):
     client = product.MCPStreamableHTTPClient(
         "local", f"http://127.0.0.1:{port}/mcp?tenant=one",
         headers={"Authorization": "Bearer static-fixture"}, offer_skills=True,
-        read_timeout_seconds=2, discovery=discovery,
+        read_timeout_seconds=30, discovery=discovery,
     )
     try:
         await client.connect()
+        yield client, calls, wire_sizes
+    finally:
+        await client.disconnect()
+        server.close()
+        await server.wait_closed()
+        for writer in list(writers):
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for writer in list(writers)))
+    assert not failures
+
+
+@modern_only
+@pytest.mark.parametrize("discovery", ["all", "tools"])
+async def test_real_loopback_extension_only_happy_path(discovery):
+    async with real_connection(discovery) as (client, calls, _):
         assert client.tools == client.prompts == []
         handle = client._skills
         assert handle is not None and handle._current()
         assert (await handle.list_page())["skills"][0]["uri"] == URI
         assert (await handle.list_page("next"))["nextCursor"] == "next"
-        assert (await handle.get(URI))["skill"]["name"] == "Demo"
-        assert (await handle.read(URI))["contents"][0]["text"] == "# Demo"
+        assert (await handle.get(URI))["skill"] == skill_entry()
+        assert (await handle.read(URI))["contents"][0]["text"] == TEXT
         assert not client._approval_http.skills.pending
         assert client.approval_binding()["httpSendAuthorization"] == 1
         expected = ["server/discover"]
@@ -215,15 +283,108 @@ async def test_real_loopback_extension_only_happy_path(discovery):
         assert all(advertised(body) == {SKILLS: {}} for _, body, _ in calls)
         assert all(headers["authorization"] == "Bearer static-fixture" for _, _, headers in calls)
         assert all(line == "POST /mcp?tenant=one HTTP/1.1" for line, _, _ in calls)
-    finally:
-        await client.disconnect()
-        server.close()
-        await server.wait_closed()
-        for writer in list(writers):
-            writer.close()
-        await asyncio.gather(*(writer.wait_closed() for writer in list(writers)))
     assert client._skills is None
     assert not handle._current()
+
+
+@modern_only
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("mode", ["text", "blob"])
+async def test_real_http_full_16mib_512_file_unlisted_skill(mode):
+    """Real socket + SDK, including worst-case six-byte JSON text escapes."""
+    def respond(body, response):
+        if body["method"] in ("skills/list", "skills/get", "resources/read"):
+            response["result"] = {
+                "resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+                **boundary_reply(body["method"], body["params"], mode),
+            }
+
+    async with real_connection(responder=respond) as (client, calls, wire_sizes):
+        handle = client._skills
+        assert (await handle.list_page())["skills"] == []
+        entry = (await handle.get(BOUNDARY_URI))["skill"]
+        assert len(entry["resources"]) == 512
+        assert sum(item["size"] for item in entry["resources"]) == SKILL_BYTES
+        assert (await handle.read(BOUNDARY_URI))["contents"][0]["text"] == BOUNDARY_TEXT
+        result = await handle.read(BOUNDARY_FILE)
+        content = result["contents"][0]
+        raw = (
+            base64.b64decode(content["blob"], validate=True) if mode == "blob"
+            else content["text"].encode()
+        )
+        expected = next(item for item in entry["resources"] if item["uri"] == BOUNDARY_FILE)
+        assert len(raw) == expected["size"] == len(boundary_content(mode))
+        assert "sha256:" + hashlib.sha256(raw).hexdigest() == expected["digest"]
+        assert wire_sizes[-1][1] > len(raw) * (6 if mode == "text" else 4 / 3)
+        assert (await handle.read("fixture://docs/unlisted/empty-509"))["contents"][0]["text"] == ""
+        assert handle._current() and not client._approval_http.skills.pending
+        assert all("mcp-session-id" not in headers for _, _, headers in calls)
+        assert all(headers["accept-encoding"] == "identity" for _, _, headers in calls[-4:])
+
+
+@modern_only
+@pytest.mark.parametrize("method,mutation", METADATA_CASES)
+async def test_http_requires_complete_typed_cache_metadata(connection, method, mutation):
+    async def replace(request, response):
+        if mutation.get("delete"):
+            response["result"].pop(mutation["field"], None)
+        else:
+            response["result"][mutation["field"]] = mutation["value"]
+        return httpx.Response(200, json=response)
+
+    async with connection(change_method=method, change=replace) as state:
+        handle = state.client._skills
+        invoke = {
+            "skills/list": handle.list_page,
+            "skills/get": lambda: handle.get(URI),
+            "resources/read": lambda: handle.read(URI),
+        }[method]
+        with pytest.raises(ValueError, match="MCP Skills"):
+            await invoke()
+        assert handle._current()
+        await state.client.call_tool("ordinary", {})
+
+
+@modern_only
+async def test_real_http_read_name_header_encodes_non_ascii_uri():
+    uri = "fixture://docs/résumé/SKILL.md"
+    async with real_connection() as (client, calls, _):
+        assert (await client._skills.read(uri))["contents"][0]["uri"] == uri
+        assert calls[-1][2]["mcp-name"] == (
+            "=?base64?" + base64.b64encode(uri.encode()).decode() + "?="
+        )
+
+
+@modern_only
+async def test_http_read_wire_ceiling_is_finite_before_sdk_dispatch(connection):
+    from amplifier_module_tool_mcp.skills_provider import MAX_READ_JSON_BYTES
+
+    class Oversized(httpx.AsyncByteStream):
+        yielded = 0
+        closed = False
+
+        async def __aiter__(self):
+            while self.yielded <= MAX_READ_JSON_BYTES:
+                self.yielded += 64 * 1024
+                yield b" " * (64 * 1024)
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = Oversized()
+
+    async def replace(request, response):
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, stream=stream,
+        )
+
+    async with connection(change_method="resources/read", change=replace) as state:
+        with pytest.raises(ValueError, match="MCP Skills"):
+            await state.client._skills.read(URI)
+        assert stream.closed
+        assert stream.yielded == MAX_READ_JSON_BYTES + 64 * 1024
+        assert not state.client._skills._current()
+        await state.client.call_tool("ordinary", {})
 
 
 async def test_default_and_legacy_paths_keep_ordinary_discovery(connection):
@@ -326,7 +487,7 @@ async def test_observe_negotiation_and_discovery_without_restricting_them(
         assert state.client._skills is None
         assert state.client._approval_http.skills is None
         assert state.http.event_hooks["response"] == []
-        assert (await state.client.read_resource(URI)).contents[0].text == "# Demo"
+        assert (await state.client.read_resource(URI)).contents[0].text == TEXT
         if extension_only:
             assert not any(
                 body["method"] in ("tools/list", "prompts/list")
@@ -361,7 +522,7 @@ async def test_ordinary_cookie_response_invalidates_but_does_not_block_io(connec
     async with connection(change_method="resources/read", change="cookie") as state:
         handle = state.client._skills
         result = await state.client.read_resource(URI)
-        assert result.contents[0].text == "# Demo"
+        assert result.contents[0].text == TEXT
         assert not handle._current()
         state.http.cookies.clear()
         assert not handle._current()  # Restoring values cannot revive authority.
@@ -495,7 +656,7 @@ async def test_body_wait_and_concurrent_ordinary_authority_change(connection):
         await asyncio.wait_for(entered.wait(), 2)
         # The Skills headers already passed; authority changes while its body waits.
         state.change_method, state.change = "resources/read", "cookie"
-        assert (await state.client.read_resource(URI)).contents[0].text == "# Demo"
+        assert (await state.client.read_resource(URI)).contents[0].text == TEXT
         state.http.cookies.clear()
         release.set()
         with pytest.raises(ValueError, match="MCP Skills"):
@@ -512,8 +673,8 @@ async def test_concurrent_skills_and_ordinary_reads_remain_separate(connection):
             handle.get(URI), handle.read(URI), state.client.read_resource(URI),
         )
         assert results[0]["skill"]["uri"] == URI
-        assert results[1]["contents"][0]["text"] == "# Demo"
-        assert results[2].contents[0].text == "# Demo"
+        assert results[1]["contents"][0]["text"] == TEXT
+        assert results[2].contents[0].text == TEXT
         assert handle._current()
         assert not state.client._approval_http.skills.pending
 
@@ -557,7 +718,7 @@ async def test_cancellation_withdraws_queued_send(connection, monkeypatch, metho
         assert response.extensions["mcp.local_approval_refusal"]
         assert method not in [body["method"] for _, body, _ in state.calls]
         # A new ordinary read is not confused with the withdrawn Skills read.
-        assert (await state.client.read_resource(URI)).contents[0].text == "# Demo"
+        assert (await state.client.read_resource(URI)).contents[0].text == TEXT
 
 
 @modern_only
