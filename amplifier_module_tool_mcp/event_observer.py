@@ -479,6 +479,161 @@ async def _checkpoint_call(
         raise _Stop("checkpoint_failed") from None
 
 
+async def _run(
+    sub: EventSubscription, session: EventSession,
+    consume: Callable[[dict, list[dict]], Awaitable[dict | None]], *,
+    checkpoint: EventCheckpoint | None = None, checkpoint_key: str | None = None,
+    wait_from_now: bool = False,
+) -> dict:
+    """Shared bounded polling state machine; only the consumer delivers data."""
+    _check(session)
+    if (checkpoint is None) != (checkpoint_key is None):
+        raise _Stop("invalid_checkpoint_config")
+    if checkpoint is not None:
+        _string(checkpoint_key, MAX_CURSOR_BYTES, "invalid_checkpoint_config")
+    arguments = _json_copy(sub.arguments, MAX_ARGUMENT_BYTES, "invalid_arguments")
+    inputs, payloads = await _contract(sub, session, arguments)
+    cursor = None
+    if checkpoint is not None:
+        cursor = _cursor(await _checkpoint_call(
+            session, lambda: checkpoint.load(checkpoint_key),
+        ))
+    seen: OrderedDict[str, None] = OrderedDict()
+    backlog_cursors: set[str] = set()
+    backlog_polls = no_progress = 0
+    while True:
+        for attempt in range(2):
+            try:
+                raw = await _request(session, partial(session.poll_events,
+                    name=sub.name, arguments=deepcopy(arguments), cursor=cursor,
+                    max_events=MAX_EVENTS, input_schema=deepcopy(inputs.schema),
+                ))
+                break
+            except _Stop as stop:
+                if stop.code != -32020 or attempt:
+                    raise
+                inputs, payloads = await _contract(sub, session, arguments)
+        # Validate the ENTIRE batch, including duplicates, before any delivery.
+        batch = _batch(raw, sub.name, payloads)
+        fresh = batch["cursor"]
+        if wait_from_now:
+            if batch["truncated"] and fresh is not None:
+                _check(session)
+                return {"status": "gap"}
+            # ext-events c77b8439: null -> now, not historical replay. A
+            # replayable bootstrap must be empty, including after nonreplay.
+            if cursor is None and fresh is not None and (
+                batch["events"] or batch["hasMore"]
+            ):
+                raise _Stop("invalid_bootstrap")
+        pending = {}
+        for event in batch["events"]:
+            if event["eventId"] not in seen:
+                pending.setdefault(event["eventId"], event)
+        if batch["hasMore"]:
+            backlog_polls += 1
+            if backlog_polls > MAX_BACKLOG_POLLS:
+                raise _Stop("backlog_limit")
+            if batch["truncated"] and fresh is not None:
+                backlog_cursors.clear()
+            else:
+                if cursor is not None:
+                    backlog_cursors.add(cursor)
+                if fresh is not None and fresh in backlog_cursors:
+                    raise _Stop("poll_cursor_cycle")
+            no_progress = no_progress + 1 if fresh == cursor and not pending else 0
+            if no_progress >= MAX_NO_PROGRESS_POLLS:
+                raise _Stop("poll_no_progress")
+        else:
+            backlog_polls = no_progress = 0
+            backlog_cursors.clear()
+        result = await _await(
+            session, partial(consume, batch, list(pending.values())), None,
+        )
+        if result is not None:
+            return result
+        _check(session)
+        if checkpoint is not None:
+            if fresh is not None:
+                await _checkpoint_call(
+                    session, partial(checkpoint.save, checkpoint_key, fresh),
+                )
+            elif cursor is not None:
+                await _checkpoint_call(
+                    session, lambda: checkpoint.clear(checkpoint_key),
+                )
+        cursor = fresh
+        for event_id in pending:
+            # A waiter must not forget progress IDs and later accept them as
+            # terminal. Stop at the bound instead of evicting that evidence.
+            if wait_from_now and len(seen) >= MAX_DEDUP_IDS:
+                raise _Stop("dedup_limit")
+            seen[event_id] = None
+            if len(seen) > MAX_DEDUP_IDS:
+                seen.popitem(last=False)
+        # Yield between immediate backlog polls; no floor/recommendation here.
+        # For ordinary polls there is deliberately NO downward delay clamp.
+        delay = 0 if batch["hasMore"] else max(sub.min_poll_ms, batch["nextPollMs"])
+        await _await(session, partial(sleep, delay / 1000), None)
+
+
+def _failure(stop: _Stop) -> dict:
+    report = {"reason": stop.reason}
+    if stop.code is not None:
+        report["error"] = {
+            "code": stop.code,
+            "message": _ERROR_NAMES.get(stop.code, "ProtocolError"),
+        }
+    return report
+
+
+async def wait_for_occurrence(
+    sub: EventSubscription, session: EventSession, match: dict,
+) -> dict:
+    """Wait from now for one validated occurrence, without hooks or storage.
+
+    Match all top-level data fields by presence and exact scalar type/value
+    (including distinct bool/int/float types). An empty match accepts the next
+    occurrence of the approved name and arguments. No cursor or payload leaves
+    this API. Replayable null-cursor bootstraps must be empty; gaps stop before
+    any occurrence in that batch. Deduplication never evicts IDs during a wait:
+    exceeding its bound stops rather than permitting changed duplicates.
+
+    The host owns approval, the overall timeout and lifetime. Session checks
+    consult current authorization around awaits and immediately before a match
+    is returned. Cancellation propagates. Each invocation is new, not durable.
+    """
+    try:
+        _check(session)
+        match = _json_copy(match, MAX_ARGUMENT_BYTES, "invalid_match")
+        if type(match) is not dict or any(
+            type(value) not in (str, int, float, bool, type(None))
+            for value in match.values()
+        ):
+            raise _Stop("invalid_match")
+
+        async def select(batch: dict, events: list[dict]) -> dict | None:
+            for event in events:
+                data = event["data"]
+                if all(
+                    key in data and type(data[key]) is type(value) and data[key] == value
+                    for key, value in match.items()
+                ):
+                    return {
+                        "status": "observed",
+                        "eventId": event["eventId"],
+                        "eventTimestamp": event["timestamp"],
+                        "untrusted": True,
+                    }
+            return None
+
+        result = await _run(sub, session, select, wait_from_now=True)
+        _check(session)
+        return result
+    except _Stop as stop:
+        return {"status": stop.kind, **_failure(stop)}
+
+
 async def observe(
     sub: EventSubscription, session: EventSession, hooks: EventHooks, *,
     checkpoint: EventCheckpoint | None = None, checkpoint_key: str | None = None,
@@ -494,63 +649,13 @@ async def observe(
     a stale session receives no further hook deliveries. Cancellation propagates.
     """
     try:
-        _check(session)
-        if (checkpoint is None) != (checkpoint_key is None):
-            raise _Stop("invalid_checkpoint_config")
-        if checkpoint is not None:
-            _string(checkpoint_key, MAX_CURSOR_BYTES, "invalid_checkpoint_config")
-        arguments = _json_copy(sub.arguments, MAX_ARGUMENT_BYTES, "invalid_arguments")
-        inputs, payloads = await _contract(sub, session, arguments)
-        cursor = None
-        if checkpoint is not None:
-            cursor = _cursor(await _checkpoint_call(
-                session, lambda: checkpoint.load(checkpoint_key),
-            ))
-        seen: OrderedDict[str, None] = OrderedDict()
-        backlog_cursors: set[str] = set()
-        backlog_polls = no_progress = 0
-        while True:
-            for attempt in range(2):
-                try:
-                    raw = await _request(session, partial(session.poll_events,
-                        name=sub.name, arguments=deepcopy(arguments), cursor=cursor,
-                        max_events=MAX_EVENTS, input_schema=deepcopy(inputs.schema),
-                    ))
-                    break
-                except _Stop as stop:
-                    if stop.code != -32020 or attempt:
-                        raise
-                    inputs, payloads = await _contract(sub, session, arguments)
-            batch = _batch(raw, sub.name, payloads)
-            fresh = batch["cursor"]
-            pending = {}
-            for event in batch["events"]:
-                if event["eventId"] not in seen:
-                    pending.setdefault(event["eventId"], event)
-            if batch["hasMore"]:
-                backlog_polls += 1
-                if backlog_polls > MAX_BACKLOG_POLLS:
-                    raise _Stop("backlog_limit")
-                if batch["truncated"] and fresh is not None:
-                    backlog_cursors.clear()
-                else:
-                    if cursor is not None:
-                        backlog_cursors.add(cursor)
-                    if fresh is not None and fresh in backlog_cursors:
-                        raise _Stop("poll_cursor_cycle")
-                no_progress = no_progress + 1 if fresh == cursor and not pending else 0
-                if no_progress >= MAX_NO_PROGRESS_POLLS:
-                    raise _Stop("poll_no_progress")
-            else:
-                backlog_polls = no_progress = 0
-                backlog_cursors.clear()
-            # Validate the ENTIRE batch, including duplicates, before any delivery.
-            if batch["truncated"] and fresh is not None:
+        async def deliver(batch: dict, events: list[dict]) -> None:
+            if batch["truncated"] and batch["cursor"] is not None:
                 await _emit(
                     session, hooks, {**sub.envelope("gap"), "truncated": True},
                     require_ack=checkpoint is not None,
                 )
-            for event in pending.values():
+            for event in events:
                 await _emit(session, hooks, {
                     **sub.envelope("occurrence"),
                     "eventId": event["eventId"],
@@ -558,34 +663,14 @@ async def observe(
                     "eventTimestamp": event["timestamp"],
                     "data": event["data"],
                 }, require_ack=checkpoint is not None)
-            _check(session)
-            if checkpoint is not None:
-                if fresh is not None:
-                    await _checkpoint_call(
-                        session, partial(checkpoint.save, checkpoint_key, fresh),
-                    )
-                elif cursor is not None:
-                    await _checkpoint_call(
-                        session, lambda: checkpoint.clear(checkpoint_key),
-                    )
-            cursor = fresh
-            for event_id in pending:
-                seen[event_id] = None
-                if len(seen) > MAX_DEDUP_IDS:
-                    seen.popitem(last=False)
-            # Yield between immediate backlog polls; no floor/recommendation here.
-            # For ordinary polls there is deliberately NO downward delay clamp.
-            delay = 0 if batch["hasMore"] else max(sub.min_poll_ms, batch["nextPollMs"])
-            await _await(session, partial(sleep, delay / 1000), None)
+
+        return await _run(
+            sub, session, deliver, checkpoint=checkpoint, checkpoint_key=checkpoint_key,
+        )
     except _Stop as stop:
         report = {
-            **sub.envelope(stop.kind), "state": "stopped", "reason": stop.reason,
+            **sub.envelope(stop.kind), "state": "stopped", **_failure(stop),
         }
-        if stop.code is not None:
-            report["error"] = {
-                "code": stop.code,
-                "message": _ERROR_NAMES.get(stop.code, "ProtocolError"),
-            }
         try:
             await _emit(session, hooks, report)
         except _Stop:

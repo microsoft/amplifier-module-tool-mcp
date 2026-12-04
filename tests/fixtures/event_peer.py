@@ -21,14 +21,14 @@ EVENT_NAME = "ci.job.changed"
 EVENT_TIME = "2026-11-01T12:00:00Z"
 
 
-def occurrence(event_id):
+def occurrence(event_id, *, job="public-demo", status="passed"):
     return {
         "eventId": event_id,
         "name": EVENT_NAME,
         "timestamp": EVENT_TIME,
         "data": {
-            "job": "public-demo",
-            "status": "passed",
+            "job": job,
+            "status": status,
             # Deliberate untrusted lookalikes must remain inside the payload.
             "server": "untrusted-server",
             "name": "untrusted-name",
@@ -159,8 +159,52 @@ class EventPeer:
                 result["cursor"] = (
                     "head-after-missed" if settings.get("phase") == "missed" else "c0"
                 )
+                if mode == "wait-past":
+                    result["cursor"] = "head-after-past"
                 if mode == "auth-drift":
                     extra_headers["Set-Cookie"] = "principal=public-drift; Path=/"
+            elif mode == "wait-match":
+                # Each stage is a distinct poll. Reusing an ID with a changed
+                # payload must not turn an already-seen occurrence into a match.
+                stages = {
+                    "c0": (
+                        [occurrence("evt-wrong-job", job="other", status="done")],
+                        "wait-progress",
+                    ),
+                    "wait-progress": (
+                        [occurrence("evt-progress", job="target", status="running")],
+                        "wait-repeated",
+                    ),
+                    "wait-repeated": (
+                        [
+                            occurrence("evt-wrong-job", job="target", status="done"),
+                            occurrence("evt-progress", job="target", status="done"),
+                        ],
+                        "wait-match",
+                    ),
+                    "wait-match": (
+                        [occurrence("evt-target-done", job="target", status="done")],
+                        "wait-complete",
+                    ),
+                }
+                if cursor in stages:
+                    events, fresh = stages[cursor]
+                    result.update(events=events, cursor=fresh, hasMore=True)
+            elif mode == "wait-gap":
+                # Even a matching occurrence cannot make a retention gap a
+                # reliable observation of the requested transition.
+                result.update(
+                    events=[occurrence("evt-after-gap", job="target", status="done")],
+                    cursor="wait-gap",
+                    truncated=True,
+                )
+            elif mode == "wait-past" and cursor == "before-past":
+                # History exists, but null means "from now", not replay. Runtime
+                # waits cannot supply this checkpoint or recover the past job.
+                result.update(
+                    events=[occurrence("evt-past", job="target", status="done")],
+                    cursor="head-after-past",
+                )
             elif mode == "flow":
                 if cursor == "c0":
                     result.update(

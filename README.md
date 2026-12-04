@@ -19,8 +19,9 @@ This module enables Amplifier to connect to MCP servers and expose their capabil
 ## Observe an MCP event (opt-in, poll only)
 
 A host can update a CI status view when an upstream job changes, without
-running an agent or calling a tool. With no `event_subscriptions` configured,
-the module sends **zero Events RPCs**. The server cannot opt itself in.
+running an agent or calling a tool. By default the module sends **zero Events
+RPCs**. Neither advertising an event nor enabling runtime waits for a server
+starts polling. The server cannot opt itself in.
 This client implements the poll mode of the **beta**
 [Events specification (pinned)](https://github.com/modelcontextprotocol/ext-events/blob/c77b84395eff0ae32f53b0516c2214fe276ed050/specification/beta/events/events.mdx);
 see the [rolling official overview](https://modelcontextprotocol.io/extensions/events/overview).
@@ -130,7 +131,71 @@ floor (default 1 s); `hasMore` drains immediately with cycle/progress limits.
 `Forbidden`, invalid results or lost authority stop observation. Investigate and
 remount explicitly; an observer never silently attaches to a replacement.
 
-### Optional restart from a host checkpoint
+### Wait for one occurrence at runtime (no per-query YAML)
+
+Under the same `tool-mcp` config as the trusted inline `servers` map, set
+`event_wait_servers: [docs]`. Leave `event_subscriptions` unset if you want
+only interactive waits. This offers the Events extension at negotiation; it
+does **not** list topics, poll, select a filter or authorize a wait. The
+module mounts `mcp_event_wait` when an enabled server has a suitable bound
+session. There is no new MCP method: this is a local Amplifier tool.
+
+For example, if the operator has reviewed `docs`'s `ci.job.changed`
+descriptor and the job/status field mapping, call **`mcp_event_wait`** with:
+
+```json
+{"server":"docs","name":"ci.job.changed","arguments":{"workspace":"demo"},"match":{"job":"target","status":"done"},"timeout_seconds":60}
+```
+
+The tool asks the host's `coordinator.approval_system` to approve the exact
+selection once, before any Events RPC. No approval channel, no wait. Use a
+channel that shows the full selection to the user or enforces equally narrow
+host policy; don't provide a blanket allow callback. **`arguments` go to the
+server; `match` stays local.** If the server supports an exact job filter,
+prefer it. The example reads events for the whole `demo` workspace; do not
+approve that scope if the host may only read one job. Local filtering is not
+an access control. `match` requires equal values in every named top-level
+payload field; omitting it means *any occurrence of this one selection*.
+It is not a query language or a subscription to all event types.
+
+The deadline covers approval, directory lookup and polling (1–300 seconds;
+60 by default, four concurrent calls per mount). A matching, validated
+occurrence returns `output.status: "observed"` and its **untrusted** event
+ID and timestamp, not its payload. Other progress does not finish the wait.
+`"gap"` or `"timeout"` means the wait ended without a reliable match.
+Denial, stale authority, unsupported filters or protocol errors fail the
+call. Cancelling the call or running the module cleanup abandons observation: no remote
+job-cancellation method, status read or model turn is invoked by this module.
+An observation request already sent cannot be retracted. On stdio the last
+send check is at SDK invocation; bytes accepted into its pipe queue may still
+be written. Stale responses cannot satisfy a wait.
+
+**“Wait until my query finishes.”** Keep the originating task receipt, server
+and principal. The host must know how that receipt maps to an advertised
+filter and, separately, which authorized status reader can confirm completion.
+Don't guess either from a server description or an event payload. A fresh
+poll starts **from now**, not from task submission; the task can finish
+between submission (or a status read) and the first poll. If an authorized
+status read already shows terminal state, no wait is needed. Otherwise use
+the event as a hint and recheck status for the *same receipt* after a match,
+gap, or deadline. If there is no authorized reader, report the observation
+or uncertainty, not that the task succeeded. This tool has no atomic
+“arm and read status” operation and never submits a replacement task.
+
+With a live host using `loop-live`, add `mcp_event_wait` to its orchestrator's
+`background_tools` list (retain existing entries, e.g. `[delegate, mcp_event_wait]`).
+Pass `"async": true` alongside the example arguments. The loop supplies this
+flag, admits the job, and returns a `job_id`. A queued job is not an armed
+subscription or a result. Use `live_job` with `{"action":"wait","job_id":"…"}`
+and inspect that job's settlement; `{"action":"cancel","job_id":"…"}` abandons
+the wait, not the query. Without a live runtime, use the foreground tool
+without `async`. Neither path is a durable idle-chat wake: a process restart
+does not rearm the wait. On hosts with `live.activation`, checks use the
+originating call's task-local ownership, including at HTTP send time.
+Hosts without that fence must cancel and join waits before transferring
+ownership. Use a host-owned durable workflow if restart recovery is required.
+
+### Optional restart from a host checkpoint (configured observers only)
 
 Without a host checkpoint each mount starts **from now**, with a null cursor.
 For a replayable source, set `checkpoint_scope` on the selected subscription
@@ -167,7 +232,7 @@ order within a subscription; there is no cross-subscription ordering.
 **Test it** (no external service, account, or LLM):
 
 ```bash
-uv run --with 'mcp==2.3.0' pytest tests/test_event*.py tests/test_http_events_binding.py
+uv run --with 'mcp==2.3.0' pytest tests/test_event*.py tests/test_http_events_binding.py tests/test_runtime_wait_wire.py
 uv run --with 'mcp==1.24.0' pytest tests/test_event_selection.py tests/test_end_to_end.py
 ```
 
@@ -537,6 +602,7 @@ tools:
 | `max_content_size` | `50000` | Maximum content size in characters. Content exceeding this limit is automatically truncated with a notice to prevent context window exhaustion |
 | `servers` | (optional) | Trusted inline server configuration (overrides external configuration) |
 | `event_subscriptions` | `[]` | Host-selected Events poll observers; see [how to subscribe](#2-subscribe-to-one-event). |
+| `event_wait_servers` | `[]` | Trusted inline server aliases eligible for the [interactive wait tool](#wait-for-one-occurrence-at-runtime-no-per-query-yaml); starts no Events RPC. |
 
 **Environment variable override**:
 ```bash

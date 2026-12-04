@@ -18,7 +18,7 @@ from mcp import types
 from pydantic import ConfigDict, TypeAdapter
 
 from .approval_binding import digest, request_digest
-from .event_protocol import EVENTS, declares_events
+from .event_protocol import EVENTS, _GuardedEvents, declares_events
 from .http_approval import HTTPApprovalRefused, _wire
 from .sdk_compat import (
     MCP_ERROR_CLASS,
@@ -80,8 +80,20 @@ class _EventCall:
     params: str
     headers: dict
     task: object
+    binding: object
     active: bool = True
     queued: bool = False
+
+    def check(self):
+        if not self.active or self.task.cancelling():
+            raise HTTPApprovalRefused("The HTTP Events invocation is no longer active")
+        try:
+            self.binding.check()
+        except ValueError:
+            # A revoked wait expires only its own queued authority, never the
+            # static profile shared with separately approved ordinary calls.
+            self.active = False
+            raise HTTPApprovalRefused("The HTTP Events owner is no longer current") from None
 
 
 class StaticHTTPEventsProfile:
@@ -206,10 +218,12 @@ class StaticHTTPEventsProfile:
             owner = _EVENT_CALL.get()
             if (
                 owner is None or owner.profile is not self or not owner.active
+                or owner.task is not asyncio.current_task()
                 or owner.queued or owner.method != method
                 or request_digest({k: v for k, v in params.items() if k != "_meta"}) != owner.params
             ):
                 self.refuse()
+            owner.check()
             owner.queued = True
             # Metadata is the SDK transport's per-RPC header envelope. Update it
             # before it crosses the task/queue boundary, never at a later hook.
@@ -236,8 +250,8 @@ class StaticHTTPEventsProfile:
         if entry is None:
             raise HTTPApprovalRefused("The static HTTP Events request is no longer active")
         owner = entry[2]
-        if owner is not None and (not owner.active or owner.task.cancelling()):
-            raise HTTPApprovalRefused("The HTTP Events invocation is no longer active")
+        if owner is not None:
+            owner.check()
         if _wire(request) != entry[0]:
             self.refuse()
         return entry
@@ -336,7 +350,7 @@ class StaticHTTPEventsProfile:
         self.pending.clear()
 
 
-class BoundHTTPEvents:
+class BoundHTTPEvents(_GuardedEvents):
     """One exact opened connection. No reconnect, polling loop or implicit retry."""
 
     def __init__(self, profile):
@@ -347,9 +361,11 @@ class BoundHTTPEvents:
             raise ValueError("Server did not advertise the Events extension")
 
     def check(self):
+        self._check_guard()
         self.profile.check()
         if (
-            self.session is None or not self.profile.client.is_connected
+            self.session is None or self.session is not self.profile.session
+            or not self.profile.client.is_connected
             or self.profile.client._events_http is not self.profile
             or self.profile.protocol is None
         ):
@@ -373,7 +389,7 @@ class BoundHTTPEvents:
         request_digest(params)
         params = json.loads(json.dumps(params, allow_nan=False))
         owner = _EventCall(
-            self.profile, method, request_digest(params), headers, asyncio.current_task()
+            self.profile, method, request_digest(params), headers, asyncio.current_task(), self
         )
         token = _EVENT_CALL.set(owner)
         try:
@@ -389,6 +405,9 @@ class BoundHTTPEvents:
             raise MCPProtocolError(
                 f"HTTP Events request failed: {info['message']}", **info
             ) from error
+        except Exception:
+            self._check_guard()  # SDK validation errors may also contain stale peer bytes.
+            raise
         finally:
             owner.active = False
             for request_id, entry in list(self.profile.pending.items()):
@@ -397,6 +416,7 @@ class BoundHTTPEvents:
             _EVENT_CALL.reset(token)
 
     async def list_events(self, cursor=None):
+        self.check()
         if cursor is not None and type(cursor) is not str:
             raise ValueError("Events list cursor must be a string or None")
         result = await self._rpc(

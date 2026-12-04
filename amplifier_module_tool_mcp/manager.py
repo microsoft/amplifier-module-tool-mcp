@@ -245,6 +245,11 @@ class MCPManager:
         # The subscription and endpoint must come from trusted module config.
         # A same-named fallback file/ephemeral attachment is not that endpoint.
         if name in self.events.servers and not ephemeral and getattr(config, "source", None) == "inline":
+            if name in self.events.wait_servers:
+                fields = ({"type", "url", "headers"} if self._detect_transport_type(config) == "streamable-http"
+                          else {"type", "command", "args", "env"})
+                if config.keys() - fields:
+                    raise ValueError("Runtime Events wait cannot interpret this server configuration")
             return {"events_enabled": True}
         return {}
 

@@ -29,13 +29,30 @@ def test_invalid_host_selection_is_not_a_subscription(entries):
         EventRuntime({"event_subscriptions": entries})
 
 
-def test_endpoint_cannot_come_from_an_alias_fallback():
-    manager = MCPManager({"event_subscriptions": [SUB]}, None)
+@pytest.mark.parametrize("config", [{"event_subscriptions": [SUB]}, {"event_wait_servers": ["docs"]}])
+def test_endpoint_cannot_come_from_an_alias_fallback(config):
+    manager = MCPManager(config, None)
     for source in ("user", "environment", "project"):
         assert not manager._event_options("docs", MCPServerConfig({}, source), False)
     assert not manager._event_options("docs", MCPServerConfig({}, "inline"), True)
     assert not manager._event_options("other", MCPServerConfig({}, "inline"), False)
     assert manager._event_options("docs", MCPServerConfig({}, "inline"), False) == {"events_enabled": True}
+
+
+@pytest.mark.parametrize("names", [None, "docs", [None], ["docs", "docs"], [{}], ["a\nb"], list(range(33))])
+def test_invalid_wait_server_admission(names):
+    with pytest.raises(ValueError):
+        EventRuntime({"event_wait_servers": names})
+
+
+@pytest.mark.parametrize("definition", [
+    {"url": "https://example.invalid/mcp", "account": "other"},
+    {"command": "unused", "disabled": True},
+])
+def test_wait_never_drops_unrecognized_host_authority_fields(definition):
+    manager = MCPManager({"event_wait_servers": ["docs"]}, None)
+    with pytest.raises(ValueError, match="cannot interpret"):
+        manager._event_options("docs", MCPServerConfig(definition, "inline"), False)
 
 
 @pytest.mark.asyncio

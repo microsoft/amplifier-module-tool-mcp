@@ -17,7 +17,7 @@ from amplifier_core import ModuleCoordinator
 from amplifier_module_tool_mcp.manager import MCPManager
 
 __version__ = "0.3.1"
-__all__ = ["mount", "MCPManager"]
+__all__ = ["MCPManager", "mount"]
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +42,22 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     mounted = {}
 
     async def cleanup():
+        if manager.events.wait_tool is not None:
+            manager.events.wait_tool.retire()
         coordinator.register_capability("mcp.ephemeral_ready", None)
         try:
             for name, wrapper in mounted.items():
-                if coordinator.get("tools", name) is wrapper:
-                    await coordinator.unmount("tools", name)
+                current = coordinator.get("tools", name)
+                seen = set()
+                # Older Core has no adapter lifecycle API: loop-live mounts
+                # AsyncTool(original) directly. Follow that identity chain,
+                # never just a same-named replacement (or an adapter cycle).
+                while current is not None and id(current) not in seen:
+                    if current is wrapper:
+                        await coordinator.unmount("tools", name)
+                        break
+                    seen.add(id(current))
+                    current = getattr(current, "original", None)
         finally:
             mounted.clear()
             await manager.stop()
@@ -55,6 +66,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
         await manager.start(ephemeral_servers=ephemeral)
         # Register all capabilities with the coordinator
         capabilities = manager.get_all_capabilities()
+        manager.events.add_wait_tool(capabilities, manager.clients, coordinator)
 
         if capabilities.keys() & (coordinator.get("tools") or {}).keys():
             raise ValueError("MCP capabilities conflict with mounted tools")
