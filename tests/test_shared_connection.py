@@ -173,3 +173,29 @@ async def test_resources_identified_by_uri_not_display_name(monkeypatch):
         assert len(await c.all_resources()) == 2
     finally:
         await c.close()
+
+
+@pytest.mark.asyncio
+async def test_validation_timeout_and_cancel_leave_no_child_processes():
+    import multiprocessing
+    # Catastrophic backtracking is contained in a killable validator, not the loop.
+    before = {p.pid for p in multiprocessing.active_children()}
+    with pytest.raises(SchemaValidationError, match="time limit"):
+        await validate({"type": "string", "pattern": "^(a+)+$"}, "a" * 40 + "!", timeout=.3)
+    task = asyncio.create_task(validate(
+        {"type": "string", "pattern": "^(a+)+$"}, "a" * 40 + "!", timeout=.3))
+    await asyncio.sleep(.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert {p.pid for p in multiprocessing.active_children()} == before
+
+
+def test_shared_client_import_does_not_import_amplifier_core():
+    import subprocess
+    code = (
+        "import sys; "
+        "import amplifier_module_tool_mcp.connection; "
+        "assert 'amplifier_core' not in sys.modules"
+    )
+    assert subprocess.run([sys.executable, "-c", code], timeout=10).returncode == 0

@@ -12,7 +12,7 @@ from amplifier_module_tool_mcp.content_utils import (
     truncate_content_if_needed,
 )
 from mcp.shared.exceptions import MCPError
-from .results import bounded_result
+from .results import bounded_result, native_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ class MCPResourceWrapper:
 
             # ToolResult.output must be a dict, not a string
             # Include MCP metadata for better log viewer experience
-            return ToolResult(
+            return native_tool_result(
                 success=True,
                 output={
                     "uri": uri,

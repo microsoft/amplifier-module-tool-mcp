@@ -352,6 +352,7 @@ class Connection:
 
     async def _invoke(self, method, args, kwargs, epoch, guard):
         client = self.client
+        epoch = self.catalog_epoch if epoch is None else epoch
         if method not in _METHODS:
             raise ValueError("Unsupported MCP request method")
         self._check_dispatch(client, epoch, None)
@@ -372,7 +373,7 @@ class Connection:
                     # Revalidate expired/uncacheable discovery for this call, not
                     # the operation. Changed schemas are never silently adopted.
                     original_catalog = copy.deepcopy(self._tools)
-                    refreshed = await self._all("tools", refresh=True, _direct=True)
+                    refreshed = await self._all("tools", refresh=True)
                     if {t["name"]: t for t in refreshed} != original_catalog:
                         await self._catalog_changed()
                         raise CatalogChanged("MCP tool definition changed; review discovery again")
@@ -388,10 +389,8 @@ class Connection:
                         if self.approval_binding() != approval.binding:
                             raise ValueError("MCP approval changed before send")
                 send_token = _SEND_GUARD.set(before_send)
-                scope = (self._approval_http.call(name, arguments, approval)
+                scope = (self._approval_http.call(name, arguments, approval, before_send=before_send)
                          if self._approval_http else nullcontext())
-                if self._approval_http:
-                    scope = self._approval_http.call(name, arguments, approval, before_send=before_send)
                 # Public low-level SDK API: stamps protocol/parameter headers and
                 # validates protocol shape, without Client.call_tool's relist/resend
                 # or session.call_tool's unbounded output-schema validation.
@@ -456,7 +455,7 @@ class Connection:
             raise
 
     async def _all(self, kind, *, max_pages=20, max_items=500, max_bytes=1_000_000,
-                   refresh=False, _direct=False):
+                   refresh=False):
         await asyncio.shield(self.ready)
         if wire(self.client.server_capabilities).get(kind) is None:
             if kind == "tools":
@@ -471,7 +470,8 @@ class Connection:
             for _ in range(max_pages):
                 # Discovery can run while an invocation waits for catalog refresh;
                 # never enqueue behind that invocation while holding this lock.
-                page = await self._invoke("list_" + kind, (), {"cursor": cursor}, epoch, None)
+                async with asyncio.timeout(30):
+                    page = await self._invoke("list_" + kind, (), {"cursor": cursor}, epoch, None)
                 items.extend(page[kind])
                 if len(items) > max_items:
                     raise ValueError("MCP catalog has too many items")

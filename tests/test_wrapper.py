@@ -1,7 +1,6 @@
 """Tests for MCP tool wrapper."""
 
 import json
-from typing import ClassVar
 
 import pytest
 from amplifier_core import ToolResult
@@ -59,6 +58,34 @@ async def test_wrapper_execute(sample_tool_def, mock_hooks):
     assert client.call_count == 1
     assert client.last_tool_name == "test_tool"
     assert client.last_arguments == {"input": "test"}
+
+
+@pytest.mark.asyncio
+async def test_native_images_use_typed_core_content_without_text_base64(sample_tool_def, mock_hooks):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
+    class ImageClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[{"type": "image", "mimeType": "image/png", "data": png}],
+                                  _meta={"ui": {"resourceUri": "ui://fixture"}})
+    result = await MCPToolWrapper("fixture", sample_tool_def, ImageClient(), mock_hooks).execute({})
+    assert result.success
+    assert result.content[1].type == "image"
+    dumped = result.model_dump()
+    assert dumped["content"][1]["source"]["data"] == png
+    assert png not in result.get_serialized_output()
+    assert png not in dumped["content"][0]["text"]
+    assert result.output["mcp_result"]["_meta"]["ui"]["resourceUri"] == "ui://fixture"
+
+
+@pytest.mark.asyncio
+async def test_structured_content_cannot_bypass_native_size_limit(sample_tool_def, mock_hooks):
+    class LargeClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[], structured_content={"large": "x" * 10000})
+    result = await MCPToolWrapper("fixture", sample_tool_def, LargeClient(), mock_hooks,
+                                  max_content_size=100).execute({})
+    assert not result.success
+    assert "size limit" in result.error["message"]
 
 
 @pytest.mark.asyncio

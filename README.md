@@ -9,10 +9,10 @@ This module enables Amplifier to connect to MCP servers and expose their capabil
 **What You Get:**
 - 🔌 **Multi-server orchestration** - Connect to multiple MCP servers simultaneously
 - 🚀 **Dual transport support** - stdio and Streamable HTTP
-- 🔄 **Auto-reconnection** - Exponential backoff with circuit breaker for resilience
-- 🛡️ **Content protection** - Automatic truncation to prevent context exhaustion
+- **Explicit recovery** - Failed application calls are never automatically replayed
+- **Content protection** - Aggregate result bounds cover text, structured data and media
 - 📊 **Health monitoring** - Track server status and connection health
-- 🔇 **Clean console** - Server logs saved to files, not cluttering output
+- **Private diagnostics** - Child stderr is suppressed; SDK diagnostics are redacted
 
 **Version:** 0.3.1
 
@@ -71,11 +71,9 @@ The two public clients accept these optional keyword-only constructor arguments:
 - `discovery="all"`: discover tools, resources and prompts as before. `"tools"`
   retains paginated tool discovery and leaves resources/prompts empty without
   requesting those capabilities.
-- `read_timeout_seconds=None`: omit the session timeout override, preserving SDK
-  defaults. A positive finite number sets the public SDK session read timeout
-  (seconds on SDK 2.x, converted to `timedelta` on supported SDK 1.x). It does not
-  renew a deadline or add retries; the HTTP connection handshake remains bounded
-  by the existing 30-second limit.
+- `read_timeout_seconds=None`: use the adapter's 60-second invocation timeout.
+  A positive finite number sets that invocation deadline. A timeout never renews
+  a deadline or replays a call; the connection handshake is bounded by 30 seconds.
 
 `MCPClient` (stdio) additionally accepts:
 
@@ -83,21 +81,21 @@ The two public clients accept these optional keyword-only constructor arguments:
   An explicit absolute path is copied at construction and passed to the child.
 - `inherit_environment=True`: merge the parent environment at connection time
   with the supplied `env`, as before. `False` copies `env` at construction and
-  suppresses inherited parent values. Because the SDK overlays its own public
-  default environment, unspecified `DEFAULT_INHERITED_ENV_VARS` are passed as
-  empty strings, not omitted. Explicit values override those blanks. Neither
+  limits inheritance to the SDK's platform allowlist (including PATH/HOME for
+  executable lookup), rather than copying ambient credentials. Explicit values
+  override those defaults. Neither
   mode changes the host process environment or working directory.
 
 Both clients also accept `call_tool(name, arguments, reconnect=False)`. This
 requires the currently connected session to remain identical through SDK
-admission and refuses with `ValueError` before invocation if it is missing or
-changed. It never reconnects. The default `reconnect=True` retains the existing
-behavior. This option applies to ordinary calls too; it adds no persistent
+admission and refuses before invocation if it is missing or changed. It never
+reconnects. The default `reconnect=True` can establish the initial connection,
+but a lost connection requires explicit disconnect/connect. This adds no persistent
 permission or unscoped HTTP final-send guarantee. Raw SDK results and existing
-structured `MCPProtocolError` mapping are unchanged.
+SDK `MCPError` code/message/data are preserved without a second error mapping.
 
-Nondefault client settings participate in connection binding checks. Default
-settings preserve existing binding keys. Hosts must require a module release
+Client settings participate in connection binding checks. The shared engine
+changes binding fingerprints; hosts must not reuse old keys. Require a module release
 that exposes these APIs before using them; an unsupported keyword or unverifiable
 binding cannot be treated as reusable approval support.
 
@@ -137,33 +135,54 @@ pass credentials in headers or environment values, not in endpoint URLs.
 
 ## Protocol and SDK support
 
-The MCP spec revision this module speaks is determined by the installed `mcp` SDK:
+Requires **`mcp>=2.3,<3`**. The official SDK owns negotiation (modern 2026-07-28
+with its supported handshake fallback), protocol headers, parameter-header mapping,
+and invalid-annotation filtering. SDK 2.3 also preserves explicit structured null.
+Our SDK1 field/error compatibility, `logging/setLevel`, arbitrary retry helpers and
+circuit-breaker plumbing have been removed. Legacy HTTP+SSE transport is not
+supported; SSE responses within Streamable HTTP remain supported by the SDK.
 
-| Installed SDK | Protocol negotiated |
-|---|---|
-| `mcp>=2.0` | **2026-07-28** — the stateless protocol. Negotiated via `server/discover`; no `initialize` handshake; every request carries `_meta`. |
-| `mcp>=1.24,<2` | Handshake-era protocol (2025-11-25 on `mcp` 1.29.0), negotiated via `initialize`. The degradation is logged once per process at WARNING. |
+`amplifier_module_tool_mcp.connection.Connection` is reusable without importing
+Amplifier Core. Its constructor takes copied configuration/secrets plus optional
+extensions, HTTP hooks, async `before_request`, synchronous `incoming_guard` and
+per-request `dispatch_guard` callbacks. Await `ready` for protocol/server info,
+capabilities and instructions, then use `request`, `all_tools`, `all_resources`,
+`all_prompts` and `close`. `interrupt` is an explicitly authorized concurrent call
+on the same session; the host decides which tool may use it.
 
-`mcp<1.24` is not supported — the `streamable_http_client` symbol does not exist under
-that name in earlier releases, so the module fails at import.
+Discovery is capability-aware, bounded and paginated (including empty cursors).
+Catalogs are connection-local; page `ttlMs` hints, including zero, are honored.
+Notifications invalidate catalogs. Expired catalogs are refreshed and compared
+as a whole before an operation: unchanged definitions continue, changed definitions
+require fresh host review. Native adapters automatically recover unchanged
+notifications; changed mounted definitions require remounting the native module.
 
-**This is not full 2026-07-28 conformance.** On `mcp>=2.0` the module negotiates and
-speaks protocol 2026-07-28 — `server/discover` era detection, `_meta` on every request,
-the required HTTP headers, cursor-following pagination — but several obligations are
-not implemented, including one the spec makes a client **MUST**:
+`schema.validate(schema, value)` uses JSON Schema 2020-12 by default, recognizes
+declared supported dialects, refuses network/filesystem reference retrieval, and
+bounds size, depth and validation time in a disposable subprocess. This has a
+measurable process-start cost; it is not a sandbox or a custom schema engine.
+On one Linux ARM64/Python 3.13 probe, 20 tiny validations took a median 103 ms
+each (90–117 ms), about 205 ms when both input and output need validation.
+This is a latency tradeoff, not a performance improvement. Windows spawn and
+frozen executable behavior are not qualified by that Linux check.
 
-- `x-mcp-header` mirroring and the `tools/list` exclusion rule it implies (a client MUST)
-- `resultType` handling and MRTR / elicitation
-- `subscriptions/listen` and all server→client notification handling
-- cache hints (`ttlMs` / `cacheScope`)
-- OAuth authorization (static config headers only)
+`results.wire` preserves aliases, explicit null and extension metadata.
+`results.bounded_result` rejects oversized aggregate results rather than truncating
+JSON into a misleading value. Native images use Core typed content, with digest/index
+references instead of base64 in model text. Audio is bounded raw MCP data, not
+claimed native model audio support.
 
-Note also that under Amplifier's default logging configuration only WARNING and above
-is shown, so the negotiated protocol version — logged at INFO — is not visible to the
-user unless the connection degraded to the legacy handshake.
+`oauth.create_oauth_provider` delegates discovery, PKCE, issuer/resource checks and
+refresh to the SDK through injected storage and redirect/callback handlers.
+Configure CIMD or an issuer-bound pre-registered client. New dynamic registration
+is refused before dispatch; existing stored client/token records are retained.
+`snapshot_oauth_state` / `restore_oauth_state` preserve acquired expiry and discovered
+authorization endpoints. Secure storage, explicit login and browser UI remain
+host responsibilities.
 
-See [`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md) for the per-obligation conformance
-table, what was actually executed to verify it, and what remains unverified.
+This is **not full protocol/extension conformance**. Tasks, generic MRTR input
+interaction and skills-distribution extensions are not implemented here.
+Unsupported interactive tool results fail explicitly without replay.
 
 ---
 

@@ -9,3 +9,8 @@ class MCPStreamableHTTPClient(MCPClient):
         self._initialize(server_name, {"name": server_name, "transport": "streamable-http",
                          "url": url}, headers, discovery, read_timeout_seconds, False)
         self.redact_connection_details = redact_connection_details
+
+    @property
+    def health_status(self):
+        return {**super().health_status, "transport": "streamable-http",
+                "url": "[private endpoint]" if self.redact_connection_details else self.url}

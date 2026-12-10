@@ -1,3 +1,4 @@
+import asyncio
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -28,7 +29,7 @@ class Storage:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("identity", ["none", "cimd", "static", "stored"])
+@pytest.mark.parametrize("identity", ["none", "cimd", "static", "stored", "issuer-change", "bad-state", "cancel"])
 async def test_real_sdk_flow_new_dcr_blocked_and_modern_identities_work(identity):
     seen, redirect = [], {}
     metadata = OAuthClientMetadata(redirect_uris=["http://localhost/callback"],
@@ -37,17 +38,23 @@ async def test_real_sdk_flow_new_dcr_blocked_and_modern_identities_work(identity
         client_id="registered", issuer="https://auth.test",
         redirect_uris=["http://localhost/callback"], token_endpoint_auth_method="none")
     storage = Storage(client=static if identity == "stored" else None)
+    if identity == "issuer-change":
+        static.issuer = "https://other-issuer.test"
 
     async def present(url):
         redirect.update(parse_qs(urlsplit(url).query))
 
     async def callback():
+        if identity == "cancel":
+            raise asyncio.CancelledError()
+        if identity == "bad-state":
+            return AuthorizationCodeResult(code="fixture-code", state="wrong", iss="https://auth.test")
         return AuthorizationCodeResult(code="fixture-code", state=redirect["state"][0], iss="https://auth.test")
 
     provider = create_oauth_provider(
         "https://resource.test/mcp", metadata, storage,
         redirect_handler=present, callback_handler=callback,
-        static_client=static if identity == "static" else None,
+        static_client=static if identity in {"static", "issuer-change", "bad-state", "cancel"} else None,
         client_metadata_url="https://client.test/client.json" if identity == "cimd" else None)
 
     async def peer(request):
@@ -73,8 +80,14 @@ async def test_real_sdk_flow_new_dcr_blocked_and_modern_identities_work(identity
         pytest.fail("Unexpected OAuth dispatch: " + str(request.url))
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(peer), auth=provider) as http:
-        if identity == "none":
+        if identity in {"none", "issuer-change"}:
             with pytest.raises(ClientConfigurationRequired, match="registration"):
+                await http.post("https://resource.test/mcp")
+        elif identity == "bad-state":
+            with pytest.raises(Exception, match="[Ss]tate"):
+                await http.post("https://resource.test/mcp")
+        elif identity == "cancel":
+            with pytest.raises(asyncio.CancelledError):
                 await http.post("https://resource.test/mcp")
         else:
             assert (await http.post("https://resource.test/mcp")).status_code == 200
@@ -84,6 +97,8 @@ async def test_real_sdk_flow_new_dcr_blocked_and_modern_identities_work(identity
             assert snapshot_oauth_state(provider)["expiresAt"] > time.time()
     assert not any(url.endswith("/register") for _, url in seen)
     assert not provider.context.lock.locked()
+    if identity in {"none", "issuer-change", "bad-state", "cancel"}:
+        assert not any(url.endswith("/token") for _, url in seen)
 
 
 @pytest.mark.asyncio

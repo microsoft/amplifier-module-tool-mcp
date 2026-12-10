@@ -84,7 +84,12 @@ def _validate_bounded(schema, instance, timeout):
         if process.pid:
             if process.is_alive():
                 process.terminate()
-            process.join()
+            process.join(timeout=1)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=1)
+            if process.is_alive():
+                raise SchemaValidationError("MCP validator process did not terminate")
             process.close()
 
 
@@ -96,5 +101,5 @@ async def validate(schema, instance, *, timeout=3):
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
-        await task
+        await asyncio.gather(task, return_exceptions=True)
         raise

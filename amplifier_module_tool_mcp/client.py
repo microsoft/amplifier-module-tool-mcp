@@ -7,7 +7,7 @@ from pathlib import Path
 
 from mcp import types
 
-from .connection import Connection, ConnectionClosed
+from .connection import CatalogChanged, Connection, ConnectionClosed
 
 
 class ConnectionState(Enum):
@@ -148,6 +148,8 @@ class MCPClient:
     def approval_scope(self, expected, tool_name, arguments, *, is_current=None):
         if not self._connection:
             raise ValueError("MCP connection has no approval binding")
+        if is_current is not None and not callable(is_current):
+            raise ValueError("The MCP invocation owner check must be callable")
         def current():
             self._require_configuration()
             return is_current() if is_current else True
@@ -166,9 +168,33 @@ class MCPClient:
         if not self.is_connected:
             raise ConnectionClosed("MCP connection changed before invocation")
         self._require_configuration()
+        if self._catalog_epoch != self._connection.catalog_epoch:
+            await self.refresh_catalog()
         return await self._connection.request(method, *args,
                                               timeout=self.read_timeout_seconds or 60,
                                               expected_epoch=self._catalog_epoch)
+
+    async def refresh_catalog(self):
+        """Refresh unchanged mounted definitions without reconnecting.
+
+        Changed definitions require the host to remount its tools; no schema is
+        silently substituted beneath an existing wrapper or approval.
+        """
+        if not self.is_connected:
+            raise ConnectionClosed("MCP connection is closed")
+        connection = self._connection
+        epoch = connection.catalog_epoch
+        tools = [dict(t, input_schema=t["inputSchema"])
+                 for t in await connection.all_tools(refresh=True)]
+        resources, prompts = [], []
+        if self.discovery == "all":
+            resources = [dict(r, mime_type=r.get("mimeType"))
+                         for r in await connection.all_resources(refresh=True)]
+            prompts = await connection.all_prompts(refresh=True)
+        if (tools != self.tools or resources != self.resources or prompts != self.prompts
+                or epoch != connection.catalog_epoch):
+            raise CatalogChanged("MCP definitions changed; remount the native module to review new schemas")
+        self._catalog_epoch = epoch
 
     async def call_tool(self, tool_name, arguments, *, reconnect=True):
         if type(reconnect) is not bool:
