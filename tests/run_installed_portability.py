@@ -6,6 +6,7 @@ PyPI; tests use only local fixtures. Creates and removes its own temporary tree.
 """
 import argparse
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -23,15 +24,26 @@ BASELINE = "de352125a43b5dedaea492455024f62d30e57706"
 TESTS = [
     "test_schema_portability.py", "test_shared_connection.py",
     "test_public_client_options.py", "test_connect_cancellation.py",
-    "test_end_to_end.py", "test_wrapper.py",
+    "test_end_to_end.py", "test_wrapper.py", "test_portability_harness.py",
 ]
 
 
 def run(command, *, cwd, output=None, timeout=300):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
-    result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
-                            timeout=timeout)
+    try:
+        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        if output:
+            output.write_bytes(exc.output or b"")
+            output.with_suffix(output.suffix + ".stderr").write_bytes(exc.stderr or b"")
+            output.with_suffix(output.suffix + ".timeout.json").write_text(json.dumps({
+                "timeout_seconds": timeout, "command": command,
+                "immediate_process": "killed and waited by subprocess.run",
+                "descendant_cleanup": "unverified on command timeout; inspect before retry",
+            }, indent=2), encoding="utf-8")
+        raise
     if output:
         output.write_bytes(result.stdout)
         output.with_suffix(output.suffix + ".stderr").write_bytes(result.stderr)
@@ -46,6 +58,17 @@ def source_hash(root):
     paths = sorted((root / "amplifier_module_tool_mcp").glob("*.py"))
     paths += [root / "pyproject.toml", root / "README.md"]
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+
+def inventory(python, work, destination):
+    code = (
+        "import importlib.metadata as m,hashlib,pathlib,json;"
+        "import amplifier_module_tool_mcp as p;"
+        "root=pathlib.Path(p.__file__).parent;"
+        "print(json.dumps({'packages':dict(sorted((d.metadata['Name'],d.version) for d in m.distributions())),"
+        "'module_sources':{f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(root.glob('*.py'))}},indent=2))"
+    )
+    run([str(python), "-I", "-c", code], cwd=work, output=destination)
 
 
 def main():
@@ -67,6 +90,9 @@ def main():
     report = {"platform": platform.platform(), "python": sys.version,
               "candidate_commit": candidate, "baseline_commit": args.baseline,
               "source_sha256": before, "checks": {}, "cleanup": "pending"}
+    report["build_packages"] = dict(sorted((d.metadata["Name"], d.version)
+                                           for d in importlib.metadata.distributions()))
+    work = None
     try:
         with tempfile.TemporaryDirectory(prefix="mcp-portability-") as temp:
             work = Path(temp)
@@ -111,6 +137,7 @@ def main():
             )
             run([str(python), "-I", "-c", check], cwd=work, output=output / "installed-import.json")
             report["checks"]["installed_outside_source"] = True
+            inventory(python, work, output / "candidate-environment.json")
             run([str(python), "-m", "pytest", "-q", "--import-mode=importlib", "--asyncio-mode=strict",
                  *["tests/" + name for name in TESTS],
                  "--junitxml=" + str(output / "portability.xml")],
@@ -122,12 +149,21 @@ def main():
             run([str(python), "-m", "pip", "install", "--force-reinstall", "--no-deps",
                  str(next(baseline_dist.glob("*.whl")))], cwd=work,
                 output=output / "baseline-install.log")
+            inventory(python, work, output / "baseline-environment.json")
             run([str(python), "-m", "tests.benchmark_validation", "--samples", str(args.samples),
                  "--label", "baseline-" + args.baseline],
                 cwd=work, output=output / "baseline-benchmark.json")
             report["checks"]["paired_benchmark"] = "passed"
         report["cleanup"] = "owned temporary tree removed"
+    except Exception as exc:
+        report["failure"] = type(exc).__name__
+        raise
     finally:
+        if work is not None:
+            report["temporary_root"] = str(work)
+            report["temporary_root_absent"] = not work.exists()
+            if not work.exists():
+                report["cleanup"] = "owned temporary tree removed"
         report["source_unchanged"] = before == source_hash(root)
         (output / "qualification.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 

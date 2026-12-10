@@ -108,9 +108,11 @@ def main():
     print(json.dumps({
         "label": args.label, "platform": platform.platform(), "machine": platform.machine(),
         "python": sys.version, "executable": sys.executable,
-        "packages": {n: importlib.metadata.version(n) for n in ("mcp", "jsonschema", "amplifier-core")},
+        "packages": dict(sorted((d.metadata["Name"], d.version) for d in importlib.metadata.distributions())),
         "source_sha256": {m.__name__: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
                           for m in (schema, connection)},
+        "helper_sha256": (hashlib.sha256(Path(schema.__file__).with_name("_schema_worker.py").read_bytes()).hexdigest()
+                          if Path(schema.__file__).with_name("_schema_worker.py").exists() else None),
         "results": asyncio.run(run(args.samples)),
     }, indent=2))
 

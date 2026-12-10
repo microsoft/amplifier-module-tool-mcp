@@ -196,6 +196,10 @@ Repeatable raw measurements: `python -m tests.benchmark_validation --samples 10`
 
 Normal installed/bundled CPython is the supported execution model. An application
 using `payload/python/python.exe` is not automatically a frozen executable.
+Dependencies must be installed in that interpreter's environment (normally a
+virtual environment or bundled site-packages). Isolated mode deliberately excludes
+user-site-only and `PYTHONPATH`-only dependencies; missing worker dependencies
+produce an actionable error rather than importing ambient directories.
 `sys.frozen` executables fail explicitly before worker launch; use a normal Python
 installation rather than relaunching an app executable as Python. Actual frozen
 app support and Windows behavior are not established by Linux tests.

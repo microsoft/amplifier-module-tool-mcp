@@ -61,6 +61,7 @@ def _validate_bounded(payload, deadline, cancelled):
         raise SchemaValidationError("MCP schema validation exceeded its time limit")
     process = None
     exchange = None
+    exchange_started = False
     response = []
     errors = []
     try:
@@ -80,6 +81,7 @@ def _validate_bounded(payload, deadline, cancelled):
         # remain able to kill/reap a child that never consumes a large payload.
         exchange = threading.Thread(target=communicate, name="mcp-schema-io", daemon=True)
         exchange.start()
+        exchange_started = True
         while exchange.is_alive():
             if cancelled.is_set():
                 return
@@ -88,13 +90,17 @@ def _validate_bounded(payload, deadline, cancelled):
                 raise SchemaValidationError("MCP schema validation exceeded its time limit")
             exchange.join(timeout=min(.02, remaining))
         output = response[0] if response and not errors else None
+        if output == b"dependencies_missing":
+            raise SchemaValidationError(
+                "Install MCP validation dependencies into the selected Python environment; "
+                "isolated workers cannot use PYTHONPATH or user-site-only dependencies")
         if process.returncode != 0 or output not in (b"ok", b"invalid", b"schema_error"):
             raise SchemaValidationError("MCP schema validator exited without a valid result")
         if output == b"invalid":
             raise SchemaValidationError("MCP value does not match its declared schema")
         if output == b"schema_error":
             raise SchemaValidationError("MCP schema is invalid or has an unresolved offline reference")
-    except OSError:
+    except (OSError, RuntimeError):
         raise SchemaValidationError("MCP schema validator could not start") from None
     finally:
         if process is not None:
@@ -105,7 +111,7 @@ def _validate_bounded(payload, deadline, cancelled):
             except subprocess.TimeoutExpired:
                 raise SchemaValidationError("MCP validator process did not terminate") from None
             finally:
-                if exchange is not None:
+                if exchange_started:
                     exchange.join(timeout=1)
                     if exchange.is_alive():
                         raise SchemaValidationError("MCP validator pipes did not close")
@@ -143,7 +149,10 @@ async def validate(schema, instance, *, timeout=3):
     # Do not queue behind unrelated default-executor jobs: the deadline includes
     # the complete worker lifecycle, and cleanup retains this exact owner.
     owner = threading.Thread(target=run, name="mcp-schema-owner", daemon=True)
-    owner.start()
+    try:
+        owner.start()
+    except RuntimeError:
+        raise SchemaValidationError("MCP validator owner could not start") from None
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:

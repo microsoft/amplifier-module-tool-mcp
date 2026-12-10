@@ -100,13 +100,14 @@ async def test_repeated_cancellation_waits_for_reaping(processes, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["slow_read", "early_exit", "bad_response"])
+@pytest.mark.parametrize("mode", ["slow_read", "early_exit", "bad_response", "dependencies"])
 async def test_large_input_startup_and_worker_failure_are_bounded(processes, monkeypatch, mode):
     original = schema.subprocess.Popen
     code = {
         "slow_read": "import time; time.sleep(10)",
         "early_exit": "raise SystemExit(7)",
         "bad_response": "import sys; sys.stdin.buffer.read(); print('unexpected-private-data')",
+        "dependencies": "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'dependencies_missing')",
     }[mode]
     def fixture_worker(args, **kwargs):
         return original([sys.executable, "-I", "-c", code], **kwargs)
@@ -117,6 +118,8 @@ async def test_large_input_startup_and_worker_failure_are_bounded(processes, mon
     assert "private" not in str(error.value)
     assert time.monotonic() - start < 2
     assert_reaped(processes[0])
+    if mode == "dependencies":
+        assert "selected Python environment" in str(error.value)
 
 
 @pytest.mark.asyncio
@@ -141,6 +144,23 @@ async def test_launch_failure_is_sanitized(monkeypatch):
     with pytest.raises(schema.SchemaValidationError, match="could not start") as error:
         await schema.validate(SIMPLE, {})
     assert "private" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_thread", ["mcp-schema-owner", "mcp-schema-io"])
+async def test_thread_start_failure_closes_owned_resources(processes, monkeypatch, failed_thread):
+    start = threading.Thread.start
+    def fail_selected(thread):
+        if thread.name == failed_thread:
+            raise RuntimeError("private resource failure")
+        return start(thread)
+    monkeypatch.setattr(threading.Thread, "start", fail_selected)
+    with pytest.raises(schema.SchemaValidationError, match="could not start"):
+        await schema.validate(SIMPLE, {})
+    if failed_thread == "mcp-schema-owner":
+        assert not processes
+    else:
+        assert_reaped(processes[0])
 
 
 @pytest.mark.asyncio
@@ -171,7 +191,7 @@ async def test_frozen_runtime_refuses_before_relaunch(monkeypatch):
     await schema.validate({}, None)  # No interpreter needed for the exact identity schema.
 
 
-@pytest.mark.parametrize("entry", ["command", "stdin", "unguarded", "guarded", "module", "console", "thread"]
+@pytest.mark.parametrize("entry", ["command", "stdin", "unguarded", "guarded", "module", "console_style", "thread"]
                          + (["windows_selector", "windows_proactor"] if os.name == "nt" else []))
 def test_host_entrypoints_not_reexecuted_with_forced_spawn(tmp_path, entry):
     # This path is the actual imported module owner: source in source tests,
@@ -188,7 +208,7 @@ def test_host_entrypoints_not_reexecuted_with_forced_spawn(tmp_path, entry):
     call = "asyncio.run(validate({'type':'string'}, 'valid')); print('VALIDATED', flush=True)"
     body = prefix + (
         f"def main():\n    {call}\nif __name__ == '__main__':\n    main()\n"
-        if entry in {"guarded", "console"} else call + "\n"
+        if entry in {"guarded", "console_style"} else call + "\n"
     )
     if entry == "thread":
         body = prefix + f"def work():\n    {call}\nthread=threading.Thread(target=work)\nthread.start()\nthread.join()\n"
@@ -247,7 +267,8 @@ async def test_input_invalid_zero_output_invalid_or_timeout_one_dispatch(monkeyp
         assert (await c.request("call_tool", "input_only", {"value": "probe"}))["_meta"]["calls"] == 3
         validate = schema.validate
         async def bounded(definition, value):
-            await validate(definition, value, timeout=.5)
+            pathological = definition.get("properties", {}).get("value", {}).get("pattern")
+            await validate(definition, value, timeout=.5 if pathological else 3)
         monkeypatch.setattr(connection, "validate", bounded)
         with pytest.raises(schema.SchemaValidationError, match="time limit"):
             await c.request("call_tool", "slow_output", {"value": "mutate"})

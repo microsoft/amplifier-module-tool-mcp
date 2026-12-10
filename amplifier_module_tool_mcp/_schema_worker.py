@@ -9,12 +9,14 @@ This process has no reference retriever and never loads remote schema content.
 import json
 import sys
 
-from jsonschema import Draft202012Validator
-from jsonschema.validators import validator_for
-from referencing import Registry
-
-
 def main():
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+    except ImportError:
+        sys.stdout.buffer.write(b"dependencies_missing")
+        return
     try:
         # Parent bounds schema at256KB and instance at1MB (JSON ASCII encoding).
         payload = sys.stdin.buffer.read(1_300_000)
