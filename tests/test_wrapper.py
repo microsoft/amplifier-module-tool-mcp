@@ -89,6 +89,23 @@ async def test_structured_content_cannot_bypass_native_size_limit(sample_tool_de
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("business", [
+    {"type": "image", "data": "not media"},
+    {"type": "image", "data": "not media", "mimeType": "business/value"},
+    {"content": [{"type": "image", "data": "nested business data"}]},
+])
+async def test_image_shaped_business_json_is_not_protocol_media(sample_tool_def, mock_hooks, business):
+    class BusinessClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[], structured_content=business, _meta=business)
+    result = await MCPToolWrapper("fixture", sample_tool_def, BusinessClient(), mock_hooks).execute({})
+    assert result.success and result.content is None
+    assert result.output["structured_content"] == business
+    assert result.output["mcp_result"]["structuredContent"] == business
+    assert result.output["mcp_result"]["_meta"] == business
+
+
+@pytest.mark.asyncio
 async def test_wrapper_error_handling(sample_tool_def, mock_hooks):
     """Test tool wrapper error handling."""
 

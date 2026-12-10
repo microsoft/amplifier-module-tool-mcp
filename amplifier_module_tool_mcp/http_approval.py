@@ -18,6 +18,10 @@ from .approval_binding import digest, request_digest, require_current
 
 _CALL = ContextVar("mcp_http_approval_call", default=None)
 _REQUEST_APPROVAL = "amplifier.mcp.approval_send"
+# JSON-RPC implementation-defined server error, outside MCP's reserved
+# -32020..-32099 range and SDK transport codes -32000/-32001. The synthetic
+# HTTP response additionally records local origin in its extensions.
+LOCAL_APPROVAL_REFUSED = -32010
 
 
 class HTTPApprovalRefused(ValueError):
@@ -374,7 +378,7 @@ class AuthorizedHTTPClient:
                     "error": {
                         # Do not collide with SDK CONNECTION_CLOSED (-32000):
                         # local refusal affects this invocation, not the session.
-                        "code": -32099,
+                        "code": LOCAL_APPROVAL_REFUSED,
                         "message": "HTTP approval refused before this send.",
                     },
                 },

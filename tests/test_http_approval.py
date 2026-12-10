@@ -67,6 +67,7 @@ async def test_owner_veto_at_actual_final_hook_after_queue_and_auth(
         with pytest.raises(MCPProtocolError, match="HTTP approval refused before this send") as error:
             await asyncio.wait_for(task, 2)
         assert "private-owner-reason" not in str(error.value)
+        assert error.value.code == -32010  # Local, not MCP-reserved/transport loss.
     assert connected.effects == []
     assert not guard.pending
     await c.call_tool("write", {"value": 2}, reconnect=False)

@@ -37,21 +37,27 @@ def native_tool_result(*, success, output, error=None):
     from amplifier_core import ToolResult
 
     images = []
-    def project(value):
-        if isinstance(value, dict):
-            if value.get("type") == "image" and isinstance(value.get("data"), str):
-                data = value["data"]
-                images.append({"type": "image", "source": {
-                    "type": "base64", "media_type": value["mimeType"], "data": data}})
-                return {**{k: project(v) for k, v in value.items() if k != "data"},
-                        "data": {"contentIndex": len(images),
-                                 "encoding": "base64",
-                                 "sha256": hashlib.sha256(data.encode()).hexdigest()}}
-            return {k: project(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [project(v) for v in value]
+    def project_block(value):
+        # Only actual MCP content blocks have media semantics. Business JSON and
+        # extension metadata may legitimately contain type/image/data keys.
+        if (isinstance(value, dict) and value.get("type") == "image"
+                and isinstance(value.get("data"), str)
+                and isinstance(value.get("mimeType"), str)):
+            data = value["data"]
+            images.append({"type": "image", "source": {
+                "type": "base64", "media_type": value["mimeType"], "data": data}})
+            return {**value, "data": {"contentIndex": len(images),
+                                     "encoding": "base64",
+                                     "sha256": hashlib.sha256(data.encode()).hexdigest()}}
         return value
-    projected = project(output)
+    projected = copy.deepcopy(output)
+    raw = projected.get("mcp_result", {})
+    if isinstance(raw.get("content"), list):
+        raw["content"] = [project_block(block) for block in raw["content"]]
+    if isinstance(raw.get("messages"), list):
+        for message in raw["messages"]:
+            if isinstance(message, dict) and "content" in message:
+                message["content"] = project_block(message["content"])
     content = ([{"type": "text", "text": json.dumps(projected, ensure_ascii=False)}, *images]
                if images else None)
     return ToolResult(success=success, output=projected, error=error, content=content)
