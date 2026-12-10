@@ -8,11 +8,14 @@ thread running. This is a computation boundary, not a security sandbox.
 
 import asyncio
 import json
-import multiprocessing
+import math
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
-from jsonschema import Draft202012Validator
 from jsonschema.validators import validator_for
-from referencing import Registry
 
 
 class SchemaValidationError(ValueError):
@@ -35,28 +38,6 @@ def _shape(value, *, max_bytes=1_000_000, max_depth=64, max_nodes=20_000):
         raise SchemaValidationError("MCP JSON exceeds validation size limit")
 
 
-def _validator(schema):
-    _shape(schema, max_bytes=256_000)
-    cls = validator_for(schema, default=None) if "$schema" in schema else Draft202012Validator
-    if cls is None:
-        raise SchemaValidationError("Unsupported MCP JSON Schema dialect")
-    cls.check_schema(schema)
-    return cls(schema, registry=Registry())
-
-
-def _validate_worker(pipe, schema, instance):
-    try:
-        _shape(instance)
-        validator = _validator(schema)
-        error = next(validator.iter_errors(instance), None)
-        # Do not echo schema/argument values (they may contain credentials).
-        pipe.send(None if error is None else "MCP value does not match its declared schema")
-    except BaseException as exc:
-        pipe.send(f"MCP schema validation failed ({type(exc).__name__})")
-    finally:
-        pipe.close()
-
-
 def validate_schema(schema):
     """Cheap catalog preflight; expensive validation always runs in the worker."""
     if not isinstance(schema, dict):
@@ -66,40 +47,117 @@ def validate_schema(schema):
         raise SchemaValidationError("Unsupported MCP JSON Schema dialect")
 
 
-def _validate_bounded(schema, instance, timeout):
-    context = multiprocessing.get_context("spawn")
-    receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_validate_worker, args=(sender, schema, instance))
+def _validate_bounded(payload, deadline, cancelled):
+    """Own process creation, communication and cleanup in one bounded thread.
+
+    A fresh isolated interpreter executes only our trusted worker file. Unlike
+    multiprocessing spawn, it never imports/reruns the host's __main__, needs no
+    host main guard, and works from stdin/notebooks and Windows selector loops.
+    No schema, argument or credential is placed in argv, files or diagnostics.
+    """
+    if cancelled.is_set():
+        return
+    if time.monotonic() >= deadline:
+        raise SchemaValidationError("MCP schema validation exceeded its time limit")
+    process = None
+    exchange = None
+    response = []
+    errors = []
     try:
-        process.start()
-        sender.close()
-        if not receiver.poll(timeout):
-            raise SchemaValidationError("MCP schema validation exceeded its time limit")
-        message = receiver.recv()
-        if message:
-            raise SchemaValidationError(message)
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).with_name("_schema_worker.py"))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            # Avoid a console flash for Windows GUI hosts using normal Python.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        def communicate():
+            try:
+                response.append(process.communicate(payload)[0])
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+        # Older supported Windows CPython versions write stdin synchronously
+        # inside communicate(), before its timeout check. A bounded owner must
+        # remain able to kill/reap a child that never consumes a large payload.
+        exchange = threading.Thread(target=communicate, name="mcp-schema-io", daemon=True)
+        exchange.start()
+        while exchange.is_alive():
+            if cancelled.is_set():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SchemaValidationError("MCP schema validation exceeded its time limit")
+            exchange.join(timeout=min(.02, remaining))
+        output = response[0] if response and not errors else None
+        if process.returncode != 0 or output not in (b"ok", b"invalid", b"schema_error"):
+            raise SchemaValidationError("MCP schema validator exited without a valid result")
+        if output == b"invalid":
+            raise SchemaValidationError("MCP value does not match its declared schema")
+        if output == b"schema_error":
+            raise SchemaValidationError("MCP schema is invalid or has an unresolved offline reference")
+    except OSError:
+        raise SchemaValidationError("MCP schema validator could not start") from None
     finally:
-        sender.close()
-        receiver.close()
-        if process.pid:
-            if process.is_alive():
-                process.terminate()
-            process.join(timeout=1)
-            if process.is_alive():
+        if process is not None:
+            if process.poll() is None:
                 process.kill()
-                process.join(timeout=1)
-            if process.is_alive():
-                raise SchemaValidationError("MCP validator process did not terminate")
-            process.close()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                raise SchemaValidationError("MCP validator process did not terminate") from None
+            finally:
+                if exchange is not None:
+                    exchange.join(timeout=1)
+                    if exchange.is_alive():
+                        raise SchemaValidationError("MCP validator pipes did not close")
+                process.stdin.close()
+                process.stdout.close()
 
 
 async def validate(schema, instance, *, timeout=3):
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("MCP validation timeout must be positive and finite")
+    deadline = time.monotonic() + timeout
     validate_schema(schema)
     _shape(instance)
-    # The thread only owns a bounded child process; cancellation joins cleanup.
-    task = asyncio.create_task(asyncio.to_thread(_validate_bounded, schema, instance, timeout))
+    if time.monotonic() >= deadline:
+        raise SchemaValidationError("MCP schema validation exceeded its time limit")
+    if schema == {}:
+        # Exact JSON Schema identity: all values are valid under the empty
+        # schema. Keep the same input bounds; do not invent a keyword fast path.
+        return
+    if getattr(sys, "frozen", False):
+        # A frozen app's executable is not a Python CLI. Relaunching it with
+        # worker flags can restart the UI/service recursively. Do not guess.
+        raise SchemaValidationError("MCP validation requires a normal Python installation; frozen executables are unsupported")
+    payload = json.dumps([schema, instance], allow_nan=False).encode()
+    cancelled = threading.Event()
+    loop = asyncio.get_running_loop()
+    task = loop.create_future()
+    def run():
+        try:
+            _validate_bounded(payload, deadline, cancelled)
+        except Exception as exc:
+            loop.call_soon_threadsafe(task.set_exception, exc)
+        else:
+            loop.call_soon_threadsafe(task.set_result, None)
+    # Do not queue behind unrelated default-executor jobs: the deadline includes
+    # the complete worker lifecycle, and cleanup retains this exact owner.
+    owner = threading.Thread(target=run, name="mcp-schema-owner", daemon=True)
+    owner.start()
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
+        cancelled.set()
+        # Repeated task.cancel() must not abandon the thread/process owner.
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if task.done() and not task.cancelled():
+            task.exception()
         raise
+    finally:
+        owner.join(timeout=1)

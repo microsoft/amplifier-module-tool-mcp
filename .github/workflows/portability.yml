@@ -1,0 +1,52 @@
+name: MCP installed Windows portability
+
+# Explicit reviewed candidate only; no pushes, pull requests, publication or secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed exact candidate commit (must match workflow ref)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installed:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Require exact reviewed workflow candidate
+        shell: pwsh
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          if ($env:CANDIDATE -notmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE -ne $env:WORKFLOW_SHA) {
+            throw "Dispatch the workflow at the reviewed candidate SHA."
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+      - name: Prepare ordinary package build dependencies
+        run: python -m pip install build hatchling
+      - name: Build exact wheels and run outside-checkout checks and paired benchmark
+        shell: pwsh
+        run: |
+          python tests/run_installed_portability.py --require-windows --samples 10 --output "$env:RUNNER_TEMP/mcp-portability-results"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain original finite-test and raw benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-windows-portability-${{ github.run_id }}
+          path: ${{ runner.temp }}/mcp-portability-results
+          if-no-files-found: error
+          retention-days: 7
