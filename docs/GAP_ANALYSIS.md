@@ -3,7 +3,8 @@
 **Date:** 2026-07-29
 **Module version:** 0.2.2
 **Target spec revision:** 2026-07-28
-**SDK dependency:** `mcp>=1.24` (no upper bound) — see `pyproject.toml`
+**SDK dependency at the time of this audit:** `mcp>=1.24` (no upper bound) — see
+`pyproject.toml` for the current requirement.
 
 This document supersedes the previous `GAP_ANALYSIS.md` (dated 2025-10-18, written
 against spec revision 2025-03-26). That version listed Streamable HTTP, Resources,

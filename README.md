@@ -72,10 +72,9 @@ The two public clients accept these optional keyword-only constructor arguments:
   retains paginated tool discovery and leaves resources/prompts empty without
   requesting those capabilities.
 - `read_timeout_seconds=None`: omit the session timeout override, preserving SDK
-  defaults. A positive finite number sets the public SDK session read timeout
-  (seconds on SDK 2.x, converted to `timedelta` on supported SDK 1.x). It does not
-  renew a deadline or add retries; the HTTP connection handshake remains bounded
-  by the existing 30-second limit.
+  defaults. A positive finite number sets the SDK session read timeout in seconds.
+  It does not renew a deadline or add retries; the HTTP connection handshake
+  remains bounded by the existing 30-second limit.
 
 `MCPClient` (stdio) additionally accepts:
 
@@ -137,20 +136,14 @@ pass credentials in headers or environment values, not in endpoint URLs.
 
 ## Protocol and SDK support
 
-The MCP spec revision this module speaks is determined by the installed `mcp` SDK:
+This module requires `mcp>=2.3.0`. It uses `server/discover` to negotiate the
+stateless **2026-07-28** protocol and can fall back to the `initialize` handshake
+for older servers.
 
-| Installed SDK | Protocol negotiated |
-|---|---|
-| `mcp>=2.0` | **2026-07-28** — the stateless protocol. Negotiated via `server/discover`; no `initialize` handshake; every request carries `_meta`. |
-| `mcp>=1.24,<2` | Handshake-era protocol (2025-11-25 on `mcp` 1.29.0), negotiated via `initialize`. The degradation is logged once per process at WARNING. |
-
-`mcp<1.24` is not supported — the `streamable_http_client` symbol does not exist under
-that name in earlier releases, so the module fails at import.
-
-**This is not full 2026-07-28 conformance.** On `mcp>=2.0` the module negotiates and
-speaks protocol 2026-07-28 — `server/discover` era detection, `_meta` on every request,
-the required HTTP headers, cursor-following pagination — but several obligations are
-not implemented, including one the spec makes a client **MUST**:
+**This is not full 2026-07-28 conformance.** On the stateless path, the module
+uses `_meta` on every request, the required HTTP headers, and cursor-following
+pagination, but several obligations are not implemented, including one the spec
+makes a client **MUST**:
 
 - `x-mcp-header` mirroring and the `tools/list` exclusion rule it implies (a client MUST)
 - `resultType` handling and MRTR / elicitation
