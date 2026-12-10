@@ -3,11 +3,63 @@ import sys
 import subprocess
 import json
 import os
+from pathlib import Path
+import time
 
 import pytest
 
 from tests import run_installed_portability as harness
 from tests.run_installed_portability import run, inventory
+
+
+def assert_no_live_process(pid):
+    """Check the actual fixture PID, independently of the cleanup sidecar."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes as w
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        api.OpenProcess.restype = w.HANDLE
+        api.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+        api.WaitForSingleObject.restype = w.DWORD
+        api.CloseHandle.argtypes = [w.HANDLE]
+        api.CloseHandle.restype = w.BOOL
+        handle = api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE only.
+        if not handle:
+            # A missing PID is absent; access denied is NOT cleanup evidence.
+            assert ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER
+            return
+        try:
+            assert api.WaitForSingleObject(handle, 2000) == 0  # Signalled: exited.
+        finally:
+            assert api.CloseHandle(handle)
+    else:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            # A killed orphan can remain a zombie until init reaps it. A zombie
+            # is not running; retain that distinction from PID absence.
+            if sys.platform.startswith("linux"):
+                try:
+                    state = Path(f"/proc/{pid}/stat").read_text()
+                except FileNotFoundError:
+                    return
+                if state.rsplit(") ", 1)[1][0] == "Z":
+                    return
+            else:
+                result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                        capture_output=True, text=True, timeout=1)
+                if (result.returncode == 1 and not result.stdout.strip()
+                        or result.returncode == 0 and result.stdout.lstrip().startswith("Z")):
+                    return
+                assert result.returncode == 0, result.stderr
+            # SIGKILL delivery is asynchronous; observe exit, never send a
+            # second cleanup signal or equate a transient running state to gone.
+            assert time.monotonic() < deadline, f"Fixture process {pid} remains live"
+            time.sleep(.01)
 
 
 def test_timeout_keeps_partial_output_and_cleanup(tmp_path):
@@ -51,17 +103,36 @@ def test_timeout_contains_descendant_with_inherited_pipes(tmp_path, leader_exits
             f"p=subprocess.Popen([sys.executable,'-c',{child!r}]); "
             "print(p.pid,flush=True); " + ("pass" if leader_exits else "time.sleep(20)"))
     output = tmp_path / "tree.log"
-    with pytest.raises(subprocess.TimeoutExpired):
-        run([sys.executable, "-u", "-c", code], cwd=tmp_path, output=output, timeout=1)
+    command = [sys.executable, "-u", "-c", code]
+    if not leader_exits:
+        # The blocking leader still MUST time out on every platform.
+        with pytest.raises(subprocess.TimeoutExpired):
+            run(command, cwd=tmp_path, output=output, timeout=1)
+        cleanup = json.loads(output.with_suffix(".log.timeout.json").read_text())["cleanup"]
+    else:
+        # Original Windows run48607718058 completed successfully here: unlike
+        # POSIX descriptors, the grandchild need not inherit the captured pipe
+        # handles. Either EOF/completion or pipe timeout is legitimate after
+        # the leader exits. Both paths must remove the actual live descendant.
+        try:
+            run(command, cwd=tmp_path, output=output, timeout=1)
+        except subprocess.TimeoutExpired:
+            cleanup = json.loads(output.with_suffix(".log.timeout.json").read_text())["cleanup"]
+        else:
+            cleanup = json.loads(output.with_suffix(".log.cleanup.json").read_text())
+    assert cleanup["launcher_reaped"]
     pid = int(output.read_text().splitlines()[0])
     if os.name == "nt":
-        cleanup = json.loads(output.with_suffix(".log.timeout.json").read_text())["cleanup"]
+        assert cleanup["kind"] == "windows_job"
         assert cleanup["active_processes"] == 0
     else:
-        # A killed orphan can briefly remain a zombie until init reaps it.
-        from pathlib import Path
-        state = Path(f"/proc/{pid}/stat")
-        assert not state.exists() or state.read_text().split(") ")[1][0] == "Z"
+        assert cleanup["kind"] == "posix_process_group"
+    assert_no_live_process(pid)
+
+
+def test_cleanup_pid_check_rejects_running_process():
+    with pytest.raises(AssertionError):
+        assert_no_live_process(os.getpid())
 
 
 def test_junit_missing_or_skipped_mandatory_e2e_rejected(tmp_path):
@@ -84,6 +155,7 @@ def test_success_cleans_lingering_descendant(tmp_path):
     assert cleanup["launcher_reaped"]
     if os.name == "nt":
         assert cleanup["active_processes"] == 0
+    assert_no_live_process(int(output.read_text().strip()))
 
 
 if os.name == "nt":
