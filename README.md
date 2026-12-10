@@ -161,10 +161,50 @@ notifications; changed mounted definitions require remounting the native module.
 declared supported dialects, refuses network/filesystem reference retrieval, and
 bounds size, depth and validation time in a disposable subprocess. This has a
 measurable process-start cost; it is not a sandbox or a custom schema engine.
-On one Linux ARM64/Python 3.13 probe, 20 tiny validations took a median 103 ms
-each (90–117 ms), about 205 ms when both input and output need validation.
-This is a latency tradeoff, not a performance improvement. Windows spawn and
-frozen executable behavior are not qualified by that Linux check.
+The worker uses the current Python interpreter, `-I` and an absolute trusted
+package script, with JSON through pipes. It does not rerun the host's entry point,
+require a host main guard, use fork, keep a worker pool, or expose values in
+command-line arguments. Both wheel and sdist include the helper. Exact empty
+`{}` schemas skip the worker only after input size/depth/node checks; other
+schemas always use `jsonschema`.
+
+The default three-second deadline starts before bounded input checks and includes
+thread scheduling, interpreter startup, input transfer and validation. Timeout or
+cancellation kills and reaps the owned validator; repeated cancellation waits for
+cleanup. Cleanup allows a further bounded process/pipe join. This is not a hard
+real-time guarantee: Python cannot preempt an OS process-creation call or a stalled
+kernel. Validation failures, including after an operation returned, never trigger
+an automatic operation replay.
+
+One paired **installed-wheel** Linux ARM64/Python 3.13 run (10 raw samples each,
+local inert MCP peer, same interpreter/dependencies) measured these medians:
+
+| Path | Previous multiprocessing worker | Isolated one-shot worker |
+|---|---:|---:|
+| Small schema validation | 259 ms | 48 ms |
+| 750-property schema | 327 ms | 115 ms |
+| MCP call, input validation only | 246 ms | 59 ms |
+| MCP call, input and output validation | 535 ms | 114 ms |
+| Native Core wrapper, input and output | 532 ms | 114 ms |
+
+This fixes host-entry-point import overhead; it does not eliminate validation
+cost. The earlier minimal `python -c` probe measured 103 ms per previous-worker
+check, while a source-tree MCP/Core benchmark measured 566 ms per check and
+1.15 seconds per two-validation call. Different host-import conditions are not
+interchangeable baselines. Pathological regex remains bounded, not optimized.
+Repeatable raw measurements: `python -m tests.benchmark_validation --samples 10`.
+
+Normal installed/bundled CPython is the supported execution model. An application
+using `payload/python/python.exe` is not automatically a frozen executable.
+`sys.frozen` executables fail explicitly before worker launch; use a normal Python
+installation rather than relaunching an app executable as Python. Actual frozen
+app support and Windows behavior are not established by Linux tests.
+
+The manual `MCP installed Windows portability` workflow requires an exact reviewed
+candidate and has no publication step. It runs
+`python tests/run_installed_portability.py --require-windows --output DIR` to check
+noneditable wheels outside source, both Windows event-loop policies, repeated
+cancellation/no-orphan cases and paired raw costs. Tests use only local MCP fixtures.
 
 `results.wire` preserves aliases, explicit null and extension metadata.
 `results.bounded_result` rejects oversized aggregate results rather than truncating
