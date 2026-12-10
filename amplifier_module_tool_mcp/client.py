@@ -6,6 +6,7 @@ from enum import Enum
 from pathlib import Path
 
 from mcp import types
+from mcp.shared.exceptions import MCPError
 
 from .connection import CatalogChanged, Connection, ConnectionClosed
 
@@ -129,9 +130,11 @@ class MCPClient:
                     self.resources = [dict(r, mime_type=r.get("mimeType"))
                                       for r in await connection.all_resources()]
                     self.prompts = await connection.all_prompts()
-            except BaseException:
+            except BaseException as exc:
                 await connection.close()
                 self._connection = None
+                if self.redact_connection_details and isinstance(exc, Exception):
+                    raise RuntimeError(f"MCP connection failed ({type(exc).__name__})") from None
                 raise
 
     async def disconnect(self):
@@ -168,11 +171,21 @@ class MCPClient:
         if not self.is_connected:
             raise ConnectionClosed("MCP connection changed before invocation")
         self._require_configuration()
-        if self._catalog_epoch != self._connection.catalog_epoch:
-            await self.refresh_catalog()
-        return await self._connection.request(method, *args,
-                                              timeout=self.read_timeout_seconds or 60,
-                                              expected_epoch=self._catalog_epoch)
+        try:
+            if self._catalog_epoch != self._connection.catalog_epoch:
+                await self.refresh_catalog()
+            return await self._connection.request(method, *args,
+                                                  timeout=self.read_timeout_seconds or 60,
+                                                  expected_epoch=self._catalog_epoch)
+        except MCPError:
+            # Structured server errors remain evidence, not transport diagnostics.
+            raise
+        except (CatalogChanged, ConnectionClosed):
+            raise
+        except Exception as exc:
+            if self.redact_connection_details:
+                raise RuntimeError(f"MCP invocation failed ({type(exc).__name__})") from None
+            raise
 
     async def refresh_catalog(self):
         """Refresh unchanged mounted definitions without reconnecting.

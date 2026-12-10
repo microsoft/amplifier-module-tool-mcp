@@ -63,3 +63,23 @@ async def test_retained_wrapper_cannot_reopen_disposed_manager_client():
     result = await wrapper.execute({})
     assert not result.success and "retired" in str(result.error)
     assert not c.is_connected
+
+
+@pytest.mark.asyncio
+async def test_native_transient_transport_error_redacted_but_success_preserved(monkeypatch):
+    peer = str(Path(__file__).parent / "fixtures" / "shared_peer.py")
+    c = MCPClient("fixture", sys.executable, ["-I", peer], redact_connection_details=True)
+    try:
+        await c.connect()
+        send = c.session.send_request
+        async def failing(*args, **kwargs):
+            raise RuntimeError("private-sentinel")
+        monkeypatch.setattr(c.session, "send_request", failing)
+        with pytest.raises(RuntimeError) as failure:
+            await c.call_tool("echo", {})
+        assert "private-sentinel" not in str(failure.value)
+        assert failure.value.__cause__ is None
+        monkeypatch.setattr(c.session, "send_request", send)
+        assert (await c.call_tool("echo", {"value": "private-sentinel"})).content
+    finally:
+        await c.disconnect()
