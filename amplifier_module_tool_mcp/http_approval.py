@@ -7,13 +7,12 @@ survives the SDK's task boundary, but never the original call's cancellation.
 There is no durable policy or automatic retry here.
 """
 
+import asyncio
 import importlib
 import json
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-
-from pydantic import RootModel
 
 from .approval_binding import digest, request_digest, require_current
 
@@ -71,6 +70,7 @@ class _Call:
     tool: str
     arguments: str
     approval: object
+    before_send: object = None
     active: bool = True
     queued: bool = False
     request_ids: set = field(default_factory=set)
@@ -131,9 +131,9 @@ class HTTPApprovalGuard:
         }
 
     @contextmanager
-    def call(self, tool, arguments, approval):
+    def call(self, tool, arguments, approval, *, before_send=None):
         call = _Call(
-            self, self.client.session, tool, request_digest(arguments), approval
+            self, self.client.session, tool, request_digest(arguments), approval, before_send
         )
         token = _CALL.set(call)
         try:
@@ -145,6 +145,11 @@ class HTTPApprovalGuard:
             _CALL.reset(token)
 
     def _check(self, call):
+        if call.before_send is not None:
+            try:
+                call.before_send()
+            except (Exception, asyncio.CancelledError):
+                raise HTTPApprovalRefused("The HTTP dispatch guard refused this send") from None
         if call.approval is not None:
             try:
                 require_current(call.approval)
@@ -178,15 +183,7 @@ class HTTPApprovalGuard:
                 )
 
     def queued(self, message):
-        # SDK 1.x serializes its JSONRPCMessage RootModel with exclude_none;
-        # 2.x serializes concrete RPC models with exclude_unset. Bind the
-        # actual supported serializer, including explicit null arguments.
-        flags = (
-            {"exclude_none": True}
-            if isinstance(message.message, RootModel)
-            else {"exclude_unset": True}
-        )
-        payload = message.message.model_dump(by_alias=True, mode="json", **flags)
+        payload = message.message.model_dump(by_alias=True, mode="json", exclude_unset=True)
         if payload.get("method") != "tools/call":
             return
         call = _CALL.get()
@@ -372,7 +369,9 @@ class AuthorizedHTTPClient:
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "error": {
-                        "code": -32000,
+                        # Do not collide with SDK CONNECTION_CLOSED (-32000):
+                        # local refusal affects this invocation, not the session.
+                        "code": -32099,
                         "message": "HTTP approval refused before this send.",
                     },
                 },

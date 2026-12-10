@@ -7,7 +7,7 @@ import pytest
 from amplifier_core import ToolResult
 from mcp.types import CallToolResult
 
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError
+from mcp.shared.exceptions import MCPError
 from amplifier_module_tool_mcp.wrapper import MCPToolWrapper
 
 
@@ -25,14 +25,7 @@ class MockMCPClient:
         self.last_tool_name = tool_name
         self.last_arguments = arguments
 
-        # Return mock result
-        class MockResult:
-            class MockContent:
-                text = "Mock tool output"
-
-            content = [MockContent()]
-
-        return MockResult()
+        return CallToolResult(content=[{"type": "text", "text": "Mock tool output"}])
 
 
 @pytest.mark.asyncio
@@ -127,14 +120,8 @@ async def test_wrapper_execute_surfaces_structured_content(sample_tool_def, mock
 
     class StructuredResultClient:
         async def call_tool(self, tool_name: str, arguments: dict):
-            class MockContent:
-                text = "text form"
-
-            class MockResult:
-                content: ClassVar[list] = [MockContent()]
-                structured_content: ClassVar[dict] = {"result": 5}
-
-            return MockResult()
+            return CallToolResult(content=[{"type": "text", "text": "text form"}],
+                                  structured_content={"result": 5})
 
     client = StructuredResultClient()
     wrapper = MCPToolWrapper("test-server", sample_tool_def, client, mock_hooks)
@@ -179,12 +166,10 @@ async def test_wrapper_execute_surfaces_mcp_protocol_error(sample_tool_def, mock
 
     class ProtocolFailingClient:
         async def call_tool(self, tool_name: str, arguments: dict):
-            raise MCPProtocolError(
-                "Tool execution failed: missing capability",
+            raise MCPError(
                 code=-32021,
                 message="missing capability",
                 data={"requiredCapabilities": ["elicitation"]},
-                explanation="MissingRequiredClientCapability: ...",
             )
 
     client = ProtocolFailingClient()
@@ -197,7 +182,6 @@ async def test_wrapper_execute_surfaces_mcp_protocol_error(sample_tool_def, mock
     assert result.error is not None
     assert result.error["mcp_error_code"] == -32021
     assert result.error["mcp_error_data"] == {"requiredCapabilities": ["elicitation"]}
-    assert "MissingRequiredClientCapability" in result.error["mcp_error_explanation"]
 
 
 @pytest.mark.asyncio

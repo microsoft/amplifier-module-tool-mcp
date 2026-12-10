@@ -15,7 +15,8 @@ import pytest_asyncio
 from mcp.client.streamable_http import StreamableHTTPTransport
 
 from amplifier_module_tool_mcp import streamable_http_client as product
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError
+from amplifier_module_tool_mcp import connection as engine
+from mcp.shared.exceptions import MCPError as MCPProtocolError
 
 SDK_MAJOR = int(version("mcp").split(".")[0])
 httpx = sdk_http.httpx if SDK_MAJOR == 1 else sdk_http.httpx2
@@ -197,7 +198,7 @@ async def connected(monkeypatch, request):
         else:
             raise AssertionError(f"Unexpected request {method}")
         if modern:
-            result.update(cacheScope="private", ttlMs=0, resultType="complete")
+            result.update(cacheScope="private", ttlMs=60000, resultType="complete")
         return httpx.Response(
             200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}
         )
@@ -208,19 +209,22 @@ async def connected(monkeypatch, request):
         timeout=2,
         follow_redirects=True,
     )
-    monkeypatch.setattr(product, "create_mcp_http_client", lambda **kwargs: http)
-    client = product.MCPStreamableHTTPClient(
-        "fixture",
-        "http://fixture.test/mcp",
-        headers={"authorization": "Bearer fixture-A"},
-    )
-    await asyncio.wait_for(client.connect(), 3)
+    monkeypatch.setattr(engine.httpx2, "AsyncClient", lambda **kwargs: http)
+    client = engine.Connection(
+        {"name": "fixture", "transport": "streamable-http", "url": "http://fixture.test/mcp"},
+        {"authorization": "Bearer fixture-A"})
+    await asyncio.wait_for(client.ready, 3)
+    await client.all_tools()
+    async def call_tool(name, arguments, **kwargs):
+        return await client.request("call_tool", name, arguments)
+    client.call_tool = call_tool
+    client.read_resource = client.client.read_resource
     try:
         yield SimpleNamespace(
             client=client, http=http, effects=effects, modern=modern, state=state
         )
     finally:
-        await asyncio.wait_for(client.disconnect(), 3)
+        await asyncio.wait_for(client.close(), 3)
     assert not client._approval_http
 
 
@@ -260,7 +264,7 @@ async def test_actual_sdk_queue_drift_refuses_before_http_effect(
         return await original(self, ctx)
 
     monkeypatch.setattr(StreamableHTTPTransport, "_handle_post_request", delayed)
-    old_session = c.session
+    old_client = c.client
     with c.approval_scope(c.approval_binding(), "write", {"value": 1}):
         task = asyncio.create_task(c.call_tool("write", {"value": 1}))
         await asyncio.wait_for(entered.wait(), 2)
@@ -273,7 +277,7 @@ async def test_actual_sdk_queue_drift_refuses_before_http_effect(
         elif change == "endpoint":
             c.url = "http://fixture.test/changed"
         elif change == "session":
-            c.session = object()
+            c.client = SimpleNamespace(session=object())
         elif change == "retired":
             c.retire()
         release.set()
@@ -281,7 +285,7 @@ async def test_actual_sdk_queue_drift_refuses_before_http_effect(
             MCPProtocolError, match="HTTP approval refused before this send"
         ):
             await asyncio.wait_for(task, 2)
-    c.session = old_session
+    c.client = old_client
     assert connected.effects == []
     assert not c._approval_http.pending
 
@@ -315,8 +319,8 @@ async def test_cancelled_queued_call_cannot_send_late(connected, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
     release.set()
-    await asyncio.wait_for(refused.wait(), 2)
-    assert not c._approval_http.pending
+    assert c.task.done()  # Shared connection joins transport on active cancellation.
+    assert c._approval_http is None
     assert connected.effects == []
 
 

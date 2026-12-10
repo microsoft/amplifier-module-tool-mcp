@@ -10,7 +10,9 @@ from amplifier_module_tool_mcp.content_utils import (
     DEFAULT_MAX_CONTENT_SIZE,
     truncate_content_if_needed,
 )
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError
+from mcp.shared.exceptions import MCPError
+from .results import bounded_result
+from .content_utils import extract_text_from_mcp_content
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +109,7 @@ class MCPPromptWrapper:
             # Get prompt from MCP server
             result = await self.client.get_prompt(self.prompt_name, input)
 
-            # Extract messages from result with size protection
+            raw = bounded_result(result, self.max_content_size)
             messages, was_truncated = self._extract_messages(result)
 
             # ToolResult.output must be a dict, not a string
@@ -121,13 +123,14 @@ class MCPPromptWrapper:
                     "mcp_prompt": self.prompt_name,
                     "content_size_chars": len(messages),
                     "content_truncated": was_truncated,
+                    "mcp_result": raw,
                 },
             )
 
-        except MCPProtocolError as e:
+        except MCPError as e:
             logger.error(
                 f"MCP prompt '{self.name}' retrieval failed with protocol error "
-                f"{e.code}: {e.explanation}"
+                f"{e.code}"
             )
             error_msg = str(e)
             return ToolResult(
@@ -139,7 +142,6 @@ class MCPPromptWrapper:
                     "mcp_prompt": self.prompt_name,
                     "mcp_error_code": e.code,
                     "mcp_error_data": e.data,
-                    "mcp_error_explanation": e.explanation,
                 },
             )
 
@@ -182,7 +184,7 @@ class MCPPromptWrapper:
                     elif isinstance(content, str):
                         text = content
                     else:
-                        text = str(content)
+                        text = extract_text_from_mcp_content([content])
 
                     parts.append(f"[{role}]\n{text}")
 

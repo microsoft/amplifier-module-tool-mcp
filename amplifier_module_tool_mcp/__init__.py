@@ -10,11 +10,10 @@ Amplifier interface.
 __amplifier_module_type__ = "tool"
 
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from amplifier_core import ModuleCoordinator
-
-from amplifier_module_tool_mcp.manager import MCPManager
+if TYPE_CHECKING:
+    from amplifier_core import ModuleCoordinator
 
 __version__ = "0.3.1"
 __all__ = ["mount", "MCPManager"]
@@ -22,7 +21,15 @@ __all__ = ["mount", "MCPManager"]
 logger = logging.getLogger(__name__)
 
 
-async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = None):
+def __getattr__(name):
+    # The reusable client must be importable without the Amplifier kernel.
+    if name == "MCPManager":
+        from .manager import MCPManager
+        return MCPManager
+    raise AttributeError(name)
+
+
+async def mount(coordinator: "ModuleCoordinator", config: dict[str, Any] | None = None):
     """
     Mount the MCP tool module.
 
@@ -38,7 +45,8 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     ephemeral = coordinator.get_capability("mcp.ephemeral_servers")
     coordinator.register_capability("mcp.ephemeral_servers", None)
     coordinator.register_capability("mcp.ephemeral_ready", None)
-    manager = MCPManager(config or {}, coordinator)
+    import sys
+    manager = getattr(sys.modules[__name__], "MCPManager")(config or {}, coordinator)
     mounted = {}
 
     async def cleanup():
