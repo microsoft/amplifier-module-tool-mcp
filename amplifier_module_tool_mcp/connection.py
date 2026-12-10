@@ -18,7 +18,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 from pydantic import TypeAdapter
 
-from .approval_binding import ConnectionBinding, bind, check, require_current
+from .approval_binding import ConnectionBinding, bind, check, digest, require_current
 from .diagnostics import private_diagnostics, protect_diagnostics
 from .http_approval import ApprovalSendStream, HTTPApprovalGuard
 from .results import bounded_result, wire
@@ -153,6 +153,7 @@ class Connection:
         self._observations = 0
         self._catalog_zero_ttl = False
         self._effective_environment = None
+        self._authorization_context = None
         self._retired = False
         self._approval_http = self._approval_connection = None
         self._protocol_version = None
@@ -208,6 +209,15 @@ class Connection:
             await self._catalog_changed()
         if isinstance(message, Exception):
             self.failure = message
+
+    async def _observe_authorization(self, request):
+        if str(request.url) != self.url:
+            return
+        context = digest([request.headers.get("authorization"), request.headers.get("cookie")])
+        if self._authorization_context is not None and context != self._authorization_context:
+            if self._catalog:
+                await self._catalog_changed()
+        self._authorization_context = context
 
     @asynccontextmanager
     async def _transport(self):
@@ -358,12 +368,12 @@ class Connection:
                 if tool is None:
                     raise CatalogChanged("Discover this MCP tool before invoking it")
                 await validate(tool["inputSchema"], arguments)
-                if time.monotonic() >= self.catalog_deadline:
+                if time.monotonic() >= self.catalog_deadline or self.auth or self.request_hooks:
                     # Revalidate expired/uncacheable discovery for this call, not
                     # the operation. Changed schemas are never silently adopted.
+                    original_catalog = copy.deepcopy(self._tools)
                     refreshed = await self._all("tools", refresh=True, _direct=True)
-                    current_tool = next((t for t in refreshed if t["name"] == name), None)
-                    if current_tool != tool:
+                    if {t["name"]: t for t in refreshed} != original_catalog:
                         await self._catalog_changed()
                         raise CatalogChanged("MCP tool definition changed; review discovery again")
                 check(self, name, arguments)
@@ -454,7 +464,7 @@ class Connection:
             return []
         async with self._catalog_lock:
             cached = self._catalog.get(kind)
-            if not refresh and cached and time.monotonic() < cached[0]:
+            if not refresh and not self.auth and not self.request_hooks and cached and time.monotonic() < cached[0]:
                 return bounded_result(cached[1], max_bytes)
             epoch, items, seen, cursor = self.catalog_epoch, [], set(), None
             deadline = float("inf")

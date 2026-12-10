@@ -297,6 +297,9 @@ class HTTPApprovalGuard:
     async def before_send(self, request):
         # HTTPX calls request hooks after auth, on each actual send. There is no
         # await between this check and returning to its transport dispatch.
+        observer = getattr(self.client, "_observe_authorization", None)
+        if observer is not None:
+            await observer(request)
         entry = self._entry(request, tagged_only=True)
         if entry is None:
             return

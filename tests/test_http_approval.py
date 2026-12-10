@@ -16,6 +16,7 @@ from mcp.client.streamable_http import StreamableHTTPTransport
 
 from amplifier_module_tool_mcp import streamable_http_client as product
 from amplifier_module_tool_mcp import connection as engine
+from amplifier_module_tool_mcp.connection import CatalogChanged
 from mcp.shared.exceptions import MCPError as MCPProtocolError
 
 SDK_MAJOR = int(version("mcp").split(".")[0])
@@ -334,6 +335,9 @@ async def test_fresh_cookie_scope_changes_key_without_reusing_old_rule(connected
     with pytest.raises(ValueError, match="changed"):
         with c.approval_scope(old, "write", {"value": 1}):
             pytest.fail("old authority was reused")
+    with pytest.raises(CatalogChanged):
+        await c.all_tools(refresh=True)  # The new cookie invalidates the old catalog.
+    await c.all_tools(refresh=True)
     with c.approval_scope(new, "write", {"value": 1}):
         await c.call_tool("write", {"value": 1})
     assert connected.effects[0]["headers"]["cookie"] == "authority=new"
@@ -465,6 +469,10 @@ async def test_ordinary_custom_auth_can_send_opaque_post(connected, body):
     connected.http.auth = TokenAuth()
     with pytest.raises(ValueError, match="authorization pipeline is unsupported"):
         c.approval_binding()
+    with pytest.raises(CatalogChanged):
+        await c.all_tools(refresh=True)
+    await c.all_tools(refresh=True)
+    connected.state.auth_posts.clear()
     await asyncio.wait_for(c.call_tool("write", {"value": 1}), 3)
     assert connected.state.auth_posts == [body]
     assert len(connected.effects) == 1

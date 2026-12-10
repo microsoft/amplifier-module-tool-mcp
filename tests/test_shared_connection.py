@@ -139,3 +139,37 @@ def test_wire_explicit_null_media_meta_and_aggregate_limit():
     assert "isError" not in result
     with pytest.raises(ResultTooLarge):
         bounded_result({"content": [], "structuredContent": "x" * 1000}, 100)
+
+
+@pytest.mark.asyncio
+async def test_expired_catalog_compares_unselected_tool_too(monkeypatch):
+    c = connection()
+    try:
+        await c.ready
+        await c.all_tools()
+        original = c.session.list_tools
+        async def changed(**kwargs):
+            page = await original(**kwargs)
+            page.tools[1].description = "changed sibling"
+            return page
+        monkeypatch.setattr(c.session, "list_tools", changed)
+        c.catalog_deadline = 0
+        with pytest.raises(CatalogChanged, match="definition changed"):
+            await c.request("call_tool", "echo", {})
+        assert c.catalog_epoch == 1 and c.is_connected
+    finally:
+        await c.close()
+
+
+@pytest.mark.asyncio
+async def test_resources_identified_by_uri_not_display_name(monkeypatch):
+    c = connection()
+    try:
+        await c.ready
+        async def page(*args):
+            return {"resources": [{"name": "same", "uri": "file:///a"},
+                                  {"name": "same", "uri": "file:///b"}]}
+        monkeypatch.setattr(c, "_invoke", page)
+        assert len(await c.all_resources()) == 2
+    finally:
+        await c.close()
