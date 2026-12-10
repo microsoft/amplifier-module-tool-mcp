@@ -204,11 +204,19 @@ produce an actionable error rather than importing ambient directories.
 installation rather than relaunching an app executable as Python. Actual frozen
 app support and Windows behavior are not established by Linux tests.
 
-The manual `MCP installed Windows portability` workflow requires an exact reviewed
-candidate and has no publication step. It runs
+The `MCP installed Windows portability` workflow is restricted to the explicitly
+reviewed `mcp/ci-portability-ccfc` test branch or an exact-candidate manual dispatch,
+and has no publication step. It runs
 `python tests/run_installed_portability.py --require-windows --output DIR` to check
 noneditable wheels outside source, both Windows event-loop policies, repeated
 cancellation/no-orphan cases and paired raw costs. Tests use only local MCP fixtures.
+The harness retains resolved build/runtime versions, installed source hashes,
+raw costs, JUnit counts and partial timeout output. Mandatory real-server,
+typed-image, cancellation and no-replay cases must run without skips. Windows
+commands enter an owned Job Object before starting test work; timeout cleanup
+requires zero active job members. POSIX harness cleanup kills the owned process
+group, not arbitrary descendants deliberately escaping it. This is a focused
+CPython 3.13 workflow, not qualification of every supported Python release.
 
 `results.wire` preserves aliases, explicit null and extension metadata.
 `results.bounded_result` rejects oversized aggregate results rather than truncating

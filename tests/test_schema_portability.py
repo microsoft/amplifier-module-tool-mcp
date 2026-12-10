@@ -137,6 +137,77 @@ async def test_timeout_includes_slow_start_before_payload(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_deadline_checked_after_process_creation(processes, monkeypatch):
+    original = schema.subprocess.Popen
+    def slow_creation(*args, **kwargs):
+        process = original(*args, **kwargs)
+        time.sleep(.08)
+        return process
+    monkeypatch.setattr(schema.subprocess, "Popen", slow_creation)
+    with pytest.raises(schema.SchemaValidationError, match="time limit"):
+        await schema.validate(SIMPLE, {}, timeout=.05)
+    assert_reaped(processes[0])
+
+
+@pytest.mark.asyncio
+async def test_already_completed_late_output_cannot_be_accepted(processes, monkeypatch):
+    original = threading.Thread
+    class InlineIO:
+        def __init__(self, target):
+            self.target = target
+        def start(self):
+            self.target()
+            time.sleep(.1)
+        def is_alive(self):
+            return False
+        def join(self, timeout=None):
+            pass
+    def thread(*args, **kwargs):
+        if kwargs.get("name") == "mcp-schema-io":
+            return InlineIO(kwargs["target"])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(schema.threading, "Thread", thread)
+    with pytest.raises(schema.SchemaValidationError, match="time limit"):
+        await schema.validate(SIMPLE, {}, timeout=.08)
+    assert_reaped(processes[0])
+
+
+@pytest.mark.asyncio
+async def test_preparation_and_cleanup_do_not_block_loop(monkeypatch):
+    shape, bounded = schema._shape, schema._validate_bounded
+    def slow_shape(*args, **kwargs):
+        time.sleep(.04)
+        return shape(*args, **kwargs)
+    def slow_cleanup(*args, **kwargs):
+        try:
+            return bounded(*args, **kwargs)
+        finally:
+            time.sleep(.1)
+    monkeypatch.setattr(schema, "_shape", slow_shape)
+    monkeypatch.setattr(schema, "_validate_bounded", slow_cleanup)
+    task = asyncio.create_task(schema.validate(SIMPLE, {"value": "valid"}))
+    beats = 0
+    while not task.done():
+        await asyncio.sleep(.005)
+        beats += 1
+    await task
+    assert beats >= 15
+    assert not [t for t in threading.enumerate() if t.name.startswith("mcp-schema-")]
+
+
+def test_width_and_huge_scalar_refused_before_serialization(monkeypatch):
+    original = schema.json.dumps
+    def bounded_dump(value, *args, **kwargs):
+        if isinstance(value, (dict, list)) or (isinstance(value, str) and len(value) > 1_000_000):
+            pytest.fail("Oversized input reached serialization")
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(schema.json, "dumps", bounded_dump)
+    for value in ([0] * 20_001, dict.fromkeys(range(20_001)), "x" * 1_000_001):
+        with pytest.raises(schema.SchemaValidationError):
+            schema._shape(value)
+
+
+@pytest.mark.asyncio
 async def test_launch_failure_is_sanitized(monkeypatch):
     def unavailable(*args, **kwargs):
         raise OSError("private-argument-value")

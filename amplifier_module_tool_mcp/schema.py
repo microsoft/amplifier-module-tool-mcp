@@ -24,18 +24,42 @@ class SchemaValidationError(ValueError):
 
 def _shape(value, *, max_bytes=1_000_000, max_depth=64, max_nodes=20_000):
     pending = [(value, 0)]
-    count = 0
+    count, size = 0, 0
     while pending:
         item, depth = pending.pop()
         count += 1
         if depth > max_depth or count > max_nodes:
             raise SchemaValidationError("MCP JSON exceeds validation complexity limits")
-        if isinstance(item, dict):
+        if type(item) in (dict, list):
+            # Check width before expanding it into a second allocation.
+            if len(item) > max_nodes - count - len(pending):
+                raise SchemaValidationError("MCP JSON exceeds validation complexity limits")
+            size += 2 + 2 * max(0, len(item) - 1)
+        if type(item) is dict:
+            for key in item:
+                if type(key) is not str:
+                    raise SchemaValidationError("MCP JSON object keys must be strings")
+                if len(key) > max_bytes:
+                    raise SchemaValidationError("MCP JSON exceeds validation size limit")
+                size += len(json.dumps(key).encode()) + 2
+                if size > max_bytes:
+                    raise SchemaValidationError("MCP JSON exceeds validation size limit")
             pending.extend((v, depth + 1) for v in item.values())
-        elif isinstance(item, list):
+        elif type(item) is list:
             pending.extend((v, depth + 1) for v in item)
-    if len(json.dumps(value, allow_nan=False).encode()) > max_bytes:
-        raise SchemaValidationError("MCP JSON exceeds validation size limit")
+        else:
+            if type(item) is str and len(item) > max_bytes:
+                raise SchemaValidationError("MCP JSON exceeds validation size limit")
+            if item is not None and type(item) not in (str, bool, int, float):
+                raise SchemaValidationError("MCP value must be exact JSON")
+            if type(item) is int and item.bit_length() > max_bytes * 4:
+                raise SchemaValidationError("MCP JSON exceeds validation size limit")
+            try:
+                size += len(json.dumps(item, allow_nan=False).encode())
+            except (ValueError, OverflowError):
+                raise SchemaValidationError("MCP value must be finite JSON") from None
+        if size > max_bytes:
+            raise SchemaValidationError("MCP JSON exceeds validation size limit")
 
 
 def validate_schema(schema):
@@ -71,6 +95,10 @@ def _validate_bounded(payload, deadline, cancelled):
             # Avoid a console flash for Windows GUI hosts using normal Python.
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if time.monotonic() >= deadline:
+            raise SchemaValidationError("MCP schema validation exceeded its time limit")
+        if cancelled.is_set():
+            return
         def communicate():
             try:
                 response.append(process.communicate(payload)[0])
@@ -89,6 +117,8 @@ def _validate_bounded(payload, deadline, cancelled):
             if remaining <= 0:
                 raise SchemaValidationError("MCP schema validation exceeded its time limit")
             exchange.join(timeout=min(.02, remaining))
+        if time.monotonic() >= deadline:
+            raise SchemaValidationError("MCP schema validation exceeded its time limit")
         output = response[0] if response and not errors else None
         if output == b"dependencies_missing":
             raise SchemaValidationError(
@@ -123,29 +153,37 @@ async def validate(schema, instance, *, timeout=3):
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("MCP validation timeout must be positive and finite")
     deadline = time.monotonic() + timeout
-    validate_schema(schema)
-    _shape(instance)
-    if time.monotonic() >= deadline:
-        raise SchemaValidationError("MCP schema validation exceeded its time limit")
-    if schema == {}:
-        # Exact JSON Schema identity: all values are valid under the empty
-        # schema. Keep the same input bounds; do not invent a keyword fast path.
-        return
-    if getattr(sys, "frozen", False):
+    if schema != {} and getattr(sys, "frozen", False):
         # A frozen app's executable is not a Python CLI. Relaunching it with
         # worker flags can restart the UI/service recursively. Do not guess.
         raise SchemaValidationError("MCP validation requires a normal Python installation; frozen executables are unsupported")
-    payload = json.dumps([schema, instance], allow_nan=False).encode()
     cancelled = threading.Event()
     loop = asyncio.get_running_loop()
     task = loop.create_future()
+    def settled(error):
+        # Cleanup is complete, but do not settle the caller until the owner
+        # itself has exited. No event-loop-blocking join is necessary.
+        if owner.is_alive():
+            loop.call_later(.001, settled, error)
+        elif error is None:
+            task.set_result(None)
+        else:
+            task.set_exception(error)
     def run():
         try:
-            _validate_bounded(payload, deadline, cancelled)
+            validate_schema(schema)
+            _shape(instance)
+            if time.monotonic() >= deadline:
+                raise SchemaValidationError("MCP schema validation exceeded its time limit")
+            if schema != {}:
+                # Encoding is off the event loop and only after scalar/width
+                # checks, which cannot allocate an unbounded duplicate value.
+                payload = json.dumps([schema, instance], allow_nan=False).encode()
+                _validate_bounded(payload, deadline, cancelled)
         except Exception as exc:
-            loop.call_soon_threadsafe(task.set_exception, exc)
+            loop.call_soon_threadsafe(settled, exc)
         else:
-            loop.call_soon_threadsafe(task.set_result, None)
+            loop.call_soon_threadsafe(settled, None)
     # Do not queue behind unrelated default-executor jobs: the deadline includes
     # the complete worker lifecycle, and cleanup retains this exact owner.
     owner = threading.Thread(target=run, name="mcp-schema-owner", daemon=True)
@@ -168,5 +206,3 @@ async def validate(schema, instance, *, timeout=3):
         if task.done() and not task.cancelled():
             task.exception()
         raise
-    finally:
-        owner.join(timeout=1)

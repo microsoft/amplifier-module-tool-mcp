@@ -1,7 +1,9 @@
 name: MCP installed Windows portability
 
-# Explicit reviewed candidate only; no pushes, pull requests, publication or secrets.
+# Only the reviewed test branch or an explicit exact-SHA dispatch; no publication.
 on:
+  push:
+    branches: ["mcp/ci-portability-ccfc"]
   workflow_dispatch:
     inputs:
       candidate:
@@ -22,16 +24,27 @@ jobs:
         env:
           CANDIDATE: ${{ inputs.candidate }}
           WORKFLOW_SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
-          if ($env:CANDIDATE -notmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE -ne $env:WORKFLOW_SHA) {
+          if ($env:EVENT -eq "push" -and $env:REF -ne "refs/heads/mcp/ci-portability-ccfc") {
+            throw "Only the reviewed test branch is permitted."
+          }
+          if ($env:EVENT -eq "workflow_dispatch" -and ($env:CANDIDATE -notmatch '^[0-9a-f]{40}$' -or $env:CANDIDATE -ne $env:WORKFLOW_SHA)) {
             throw "Dispatch the workflow at the reviewed candidate SHA."
           }
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.candidate }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - name: Verify checked out head
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_SHA) { throw "Checkout head mismatch" }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
           architecture: "x64"
@@ -44,7 +57,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain original finite-test and raw benchmark evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mcp-windows-portability-${{ github.run_id }}
           path: ${{ runner.temp }}/mcp-portability-results

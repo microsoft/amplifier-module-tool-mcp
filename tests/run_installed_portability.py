@@ -19,6 +19,12 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+import xml.etree.ElementTree as ET
+
+try:
+    from tests.contained_command import execute
+except ModuleNotFoundError:  # Direct script invocation starts with tests/ on sys.path.
+    from contained_command import execute
 
 BASELINE = "de352125a43b5dedaea492455024f62d30e57706"
 TESTS = [
@@ -32,21 +38,21 @@ def run(command, *, cwd, output=None, timeout=300):
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     try:
-        result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
-                                timeout=timeout)
+        result = execute(command, cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         if output:
             output.write_bytes(exc.output or b"")
             output.with_suffix(output.suffix + ".stderr").write_bytes(exc.stderr or b"")
             output.with_suffix(output.suffix + ".timeout.json").write_text(json.dumps({
                 "timeout_seconds": timeout, "command": command,
-                "immediate_process": "killed and waited by subprocess.run",
-                "descendant_cleanup": "unverified on command timeout; inspect before retry",
+                "cleanup": getattr(exc, "cleanup", {"status": "unverified; inspect before retry"}),
             }, indent=2), encoding="utf-8")
         raise
     if output:
         output.write_bytes(result.stdout)
         output.with_suffix(output.suffix + ".stderr").write_bytes(result.stderr)
+        output.with_suffix(output.suffix + ".cleanup.json").write_text(
+            json.dumps(result.cleanup, indent=2), encoding="utf-8")
     if result.returncode:
         sys.stderr.buffer.write(result.stderr)
         sys.stderr.buffer.write(result.stdout[-10000:])
@@ -57,6 +63,8 @@ def run(command, *, cwd, output=None, timeout=300):
 def source_hash(root):
     paths = sorted((root / "amplifier_module_tool_mcp").glob("*.py"))
     paths += [root / "pyproject.toml", root / "README.md"]
+    paths += sorted((root / "tests").rglob("*.py"))
+    paths += sorted((root / ".github" / "workflows").glob("*.yml"))
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
 
@@ -69,6 +77,22 @@ def inventory(python, work, destination):
         "'module_sources':{f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(root.glob('*.py'))}},indent=2))"
     )
     run([str(python), "-I", "-c", code], cwd=work, output=destination)
+
+
+def require_test_results(path):
+    cases = ET.parse(path).getroot().findall(".//testcase")
+    counts = {"tests": len(cases), "failures": 0, "errors": 0, "skipped": 0}
+    for case in cases:
+        for tag in ("failure", "error", "skipped"):
+            counts[{"failure": "failures", "error": "errors", "skipped": "skipped"}[tag]] += len(case.findall(tag))
+    mandatory = {"test_real_server_connect_discover_call_disconnect",
+                 "test_real_stdio_image_reaches_core_typed_boundary",
+                 "test_repeated_cancellation_waits_for_reaping",
+                 "test_input_invalid_zero_output_invalid_or_timeout_one_dispatch"}
+    passed = {c.get("name") for c in cases if not any(c.find(t) is not None for t in ("failure", "error", "skipped"))}
+    if any(counts[k] for k in ("failures", "errors", "skipped")) or not mandatory <= passed:
+        raise RuntimeError(f"Finite installed qualification incomplete: {counts}; missing {sorted(mandatory-passed)}")
+    return counts
 
 
 def main():
@@ -142,7 +166,7 @@ def main():
                  *["tests/" + name for name in TESTS],
                  "--junitxml=" + str(output / "portability.xml")],
                 cwd=work, output=output / "portability.log")
-            report["checks"]["finite_tests"] = "passed"
+            report["checks"]["finite_tests"] = require_test_results(output / "portability.xml")
             run([str(python), "-m", "tests.benchmark_validation", "--samples", str(args.samples),
                  "--label", "candidate-" + candidate],
                 cwd=work, output=output / "candidate-benchmark.json")
