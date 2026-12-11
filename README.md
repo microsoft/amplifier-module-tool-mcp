@@ -243,7 +243,12 @@ concurrent streams and deduplication history are bounded. Deduplication is per
 logical subscription, including explicit `events_reconnect`; it is not global.
 Absent/null cursors clear the stored position. Empty polls, gaps and termination
 are observable, not silently presented as recovered history. Pollers honor
-`nextPollMs` with a configurable floor; `hasMore` drains without that delay.
+`nextPollMs` with a configurable floor. Useful `hasMore` backlogs drain
+immediately for at most 32 consecutive re-polls before a positive delay.
+Empty/duplicate-only replies and cleared cursors take the normal delay, even
+when `hasMore` is true. Repeated or cycling opaque cursors are not treated as
+termination or errors; this bounds scheduling work without rejecting a valid
+long backlog.
 Reconnect is explicit observation-only POST, not legacy Last-Event-ID GET or an
 application replay. The SDK still owns JSON/SSE parsing and correlation.
 

@@ -97,6 +97,7 @@ class EventPoller:
             self.guard()
 
     async def run(self):
+        immediate_repolls = 0
         while not self.closed:
             result = await self.owner.events_poll(self.name, self.arguments, cursor=self.cursor,
                                                   context=self.context, dispatch_guard=self.current)
@@ -107,6 +108,7 @@ class EventPoller:
                     fresh.append(event)
                     batch_seen.add(event["eventId"])
             # Expose empty batches/gaps and the safe cursor too, not only events.
+            has_fresh = bool(fresh)
             self.current()
             await self.callback({**result, "events": fresh})
             self.current()
@@ -115,7 +117,17 @@ class EventPoller:
                 if len(self.seen) > 2048:
                     self.seen.pop(next(iter(self.seen)))
             self.cursor = result["cursor"]
-            await asyncio.sleep(0 if result["hasMore"] else max(self.floor_ms, result["nextPollMs"]) / 1000)
+            # Opaque cursor changes cannot prove progress, and repeats need not
+            # indicate failure. Pace empty/duplicate-only replies; periodically
+            # yield even for useful backlogs so fresh IDs cannot evade the floor.
+            # 32 is a local scheduling budget, not a protocol page/event limit.
+            if result["hasMore"] and has_fresh and self.cursor is not None and immediate_repolls < 32:
+                immediate_repolls += 1
+                delay = 0
+            else:
+                immediate_repolls = 0
+                delay = max(self.floor_ms, result["nextPollMs"]) / 1000
+            await asyncio.sleep(delay)
 
     async def close(self):
         self.closed = True
