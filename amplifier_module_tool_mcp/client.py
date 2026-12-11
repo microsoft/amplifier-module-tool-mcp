@@ -9,6 +9,7 @@ from mcp import types
 from mcp.shared.exceptions import MCPError
 
 from .connection import CatalogChanged, Connection, ConnectionClosed
+from .native_features import NativeFeatures
 
 
 class ConnectionState(Enum):
@@ -19,7 +20,7 @@ class ConnectionState(Enum):
     ERROR = "error"
 
 
-class MCPClient:
+class MCPClient(NativeFeatures):
     """Existing native client API; transport/protocol ownership lives in Connection.
 
     Arbitrary retry and circuit-breaker helpers were removed. Failed calls never
@@ -28,7 +29,8 @@ class MCPClient:
 
     def __init__(self, server_name, command, args, env=None, *, verbose_servers=False,
                  server_log_dir=None, redact_connection_details=False, cwd=None,
-                 inherit_environment=True, discovery="all", read_timeout_seconds=None):
+                 inherit_environment=True, discovery="all", read_timeout_seconds=None,
+                 interaction_handlers=None, interaction_context="native", resource_guard=None):
         if cwd is not None and not Path(cwd).is_absolute():
             raise ValueError("MCP cwd must be an absolute path")
         if type(inherit_environment) is not bool:
@@ -37,6 +39,9 @@ class MCPClient:
                          "command": command, "args": list(args), "cwd": str(cwd) if cwd else None},
                          env, discovery, read_timeout_seconds, inherit_environment)
         self.redact_connection_details = redact_connection_details
+        self.interaction_handlers = interaction_handlers
+        self.interaction_context = interaction_context
+        self.resource_guard = resource_guard
         # Legacy logging options remain accepted, but the shared transport sends
         # child stderr to devnull. Host diagnostics must not expose credentials.
 
@@ -57,6 +62,9 @@ class MCPClient:
         self.tools, self.resources, self.prompts = [], [], []
         self._tool_definitions = {}
         self._catalog_epoch = 0
+        self.interaction_handlers = None
+        self.interaction_context = "native"
+        self.resource_guard = None
 
     @property
     def command(self):
@@ -118,7 +126,9 @@ class MCPClient:
             if self._connection is not None:
                 raise ConnectionClosed("MCP connection closed; disconnect before reconnecting explicitly")
             connection = Connection(self.config, self.secrets,
-                                    inherit_environment=self.inherit_environment)
+                                    inherit_environment=self.inherit_environment,
+                                    interaction_handlers=self.interaction_handlers,
+                                    resource_guard=self.resource_guard)
             self._connection = connection
             try:
                 await asyncio.shield(connection.ready)
@@ -212,13 +222,26 @@ class MCPClient:
     async def call_tool(self, tool_name, arguments, *, reconnect=True):
         if type(reconnect) is not bool:
             raise ValueError("MCP reconnect must be a boolean")
-        result = await self._request("call_tool", tool_name, arguments, reconnect=reconnect)
+        if self.interaction_handlers is not None:
+            if self._connection is None and reconnect:
+                await self.connect()
+            result = await self._native_interaction("invoke_tool", tool_name, arguments)
+        else:
+            result = await self._request("call_tool", tool_name, arguments, reconnect=reconnect)
         return types.CallToolResult.model_validate(result)
 
     async def read_resource(self, uri):
+        if self.interaction_handlers is not None:
+            if self._connection is None:
+                await self.connect()
+            return types.ReadResourceResult.model_validate(await self._native_interaction("invoke_resource", uri))
         return types.ReadResourceResult.model_validate(await self._request("read_resource", uri))
 
     async def get_prompt(self, name, arguments=None):
+        if self.interaction_handlers is not None:
+            if self._connection is None:
+                await self.connect()
+            return types.GetPromptResult.model_validate(await self._native_interaction("invoke_prompt", name, arguments or {}))
         return types.GetPromptResult.model_validate(await self._request("get_prompt", name, arguments or {}))
 
     def get_tools(self):

@@ -60,4 +60,7 @@ def mock_coordinator(mock_hooks):
         def __init__(self):
             self.hooks = mock_hooks
 
+        def get_capability(self, name):
+            return None
+
     return MockCoordinator()

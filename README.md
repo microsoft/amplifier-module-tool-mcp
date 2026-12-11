@@ -4,7 +4,9 @@ Modular capability that adds Model Context Protocol (MCP) server integration to 
 
 ## Overview
 
-This module enables Amplifier to connect to MCP servers and expose their capabilities (Tools, Resources, Prompts) to LLM agents. Connect to any MCP-compatible server and make its tools available to your AI agents.
+This module connects Amplifier to MCP servers and exposes tools, resources and
+prompts, with explicit host APIs for supported modern interactions and extensions.
+Features are negotiated individually; this is not a universal MCP conformance claim.
 
 **What You Get:**
 - 🔌 **Multi-server orchestration** - Connect to multiple MCP servers simultaneously
@@ -37,7 +39,9 @@ it does not cancel unrelated calls on the connection.
 Custom HTTP auth flows and URL credentials do not offer this optional binding.
 An approved call cannot follow a redirect or resend: a new request needs a new
 approval decision. Refusing a later send does not undo a request already sent.
-Ordinary unbound calls retain the SDK's auth and redirect behavior. Hosts must
+Ordinary unbound compatibility calls retain the SDK's auth and redirect behavior.
+New explicit interactive and extension requests are single-send even without an
+optional approval scope; authentication or redirection cannot replay them. Hosts must
 keep older HTTP clients without the send-authorization capability Once-only.
 
 The scope checks the exact session and request before reconnect and immediately
@@ -149,6 +153,137 @@ per-request `dispatch_guard` callbacks. Await `ready` for protocol/server info,
 capabilities and instructions, then use `request`, `all_tools`, `all_resources`,
 `all_prompts` and `close`. `interrupt` is an explicitly authorized concurrent call
 on the same session; the host decides which tool may use it.
+
+### Modern interactive and extension APIs
+
+These APIs use the existing connection and SDK 2.3 request dispatcher. They do not
+start another client, invoke models, open browsers, persist credentials or grant
+permission. The host owns presentation, consent, private persistence and execution
+policy. Callbacks and remote content are data, not authority to run another tool.
+
+**Elicitation / multi-round-trip requests (2026-07-28):**
+
+```python
+from amplifier_module_tool_mcp.interaction import InteractionHandlers, validate_input
+
+async def form(pending, input_id, params):
+    # params.message / params.requested_schema are untrusted server content.
+    # Return None to defer to an existing host UI, without resuming the RPC.
+    return None
+
+result = await connection.invoke_tool(
+    "choose", {}, context="host-operation-id",
+    handlers=InteractionHandlers(form=form),
+)
+# Explicitly submit a decision for exactly this pending round:
+if result.kind == "input_required":
+    result = await connection.resume(
+        result.pending.continuation_id,
+        {"server-input-id": {"action": "decline"}},
+        context="host-operation-id",
+    )
+```
+
+`InvocationResult.kind` is `complete`, `input_required` or `task`; its fields
+include `invocation_id`, `context`, `revision` and respectively `result`, `pending`
+or `task`. `PendingInput` exposes typed `input_requests`, a continuation ID, a
+local expiry and supported-mode flag. Opaque server `requestState` stays private
+inside the connection and is echoed unchanged only on explicit resume. Each
+round obtains a fresh SDK request ID; that is **not** an idempotency guarantee.
+Repeated/stale/foreign submissions fail locally. Schema failures affect that
+call, not unrelated work. `abandon` forgets local input; it does not undo effects.
+
+`InteractionHandlers` supports **form and URL only**. Return SDK `ElicitResult`
+or a dictionary with `action: accept|decline|cancel`; accepted forms include
+`content`, URL decisions do not. A URL acceptance is navigation consent, not
+proof of authorization/payment completion. No URL is opened or prefetched here.
+`validate_input(schema, content)` reuses the bounded offline validator without
+echoing values in errors. `resolve_inputs` explicitly invokes host callbacks but
+does not send a continuation. `invoke_resource` and `invoke_prompt` have the same
+round semantics. Deprecated roots and sampling are not advertised or implemented.
+
+Capabilities are narrowed per request to the selected handlers/extensions using
+the typed transport adapter, not by mutating shared SDK session state. An optional
+`progress` callback receives a `ProgressEvent` bound to invocation/context/round.
+Late, duplicate or decreasing progress is ignored; progress never renews the
+deadline or proves completion. Per-invocation cancellation leaves unrelated
+requests usable. Lost outcomes are never automatically replayed.
+
+**Tasks (`io.modelcontextprotocol/tasks`, published 2026-07-28):**
+`invoke_tool(..., task=True)` accepts either synchronous completion or a flat
+modern task handle. No task augmentation is offered for resource/prompt calls.
+Use `task_get(handle_id, context=...)`, `task_update(handle_id, responses, ...)`
+and `task_cancel(handle_id, ...)`. Update/cancel acknowledgements do not change
+the observed status: cancellation may lose a race to completion. `task_get`
+returns the original result in the completed detail; `isError` still means a
+completed tool execution, not a failed task. Output validation uses the original
+captured tool contract, even if discovery later changes.
+
+Handles are bounded, source/context-bound, expire from server creation time and
+retain submitted input IDs and uncertain mutation state. `export_task` /
+`restore_task` are private host persistence helpers, not global enumeration.
+Restoring a known task preserves its existing mutation state. After reconnect,
+recover by reading the existing task, never starting the original tool again.
+Hosts should honor the current `poll_interval_ms` when scheduling reads.
+`known_tasks` lists local handles only; legacy `tasks/list` and `tasks/result`
+are not used. Task progress is status/statusMessage, not core call progress.
+
+**Subscriptions and Events:** `subscribe(SubscriptionOptions(...), callback,
+context=...)` supports core list/resource changes and modern task IDs. It validates
+the first acknowledgement and accepted subset. `events_list`, `events_poll`,
+`events_stream` and `events_watch_poll` implement the official Events Beta
+`io.modelcontextprotocol/events` poll and push modes. Webhook-only delivery is
+explicitly unsupported; no webhook receiver is advertised.
+
+Push callbacks receive `SubscriptionEvent(subscription_id, context, method,
+params)` for active/event/error/heartbeat/terminated notifications. Streams expose
+`close()` and `wait()`; they have separate acknowledgement/heartbeat deadlines,
+not the ordinary tool timeout. Closing one stream leaves others usable. Queues,
+concurrent streams and deduplication history are bounded. Deduplication is per
+logical subscription, including explicit `events_reconnect`; it is not global.
+Absent/null cursors clear the stored position. Empty polls, gaps and termination
+are observable, not silently presented as recovered history. Pollers honor
+`nextPollMs` with a configurable floor; `hasMore` drains without that delay.
+Reconnect is explicit observation-only POST, not legacy Last-Event-ID GET or an
+application replay. The SDK still owns JSON/SSE parsing and correlation.
+
+**Official Skills:** `skills_list(cursor=...)`, `skills_get(uri)`,
+`skills_read_resource(uri)` and optional `skills_directory_read(uri,cursor=...)`
+are read-only typed transport methods gated by the extension and resources
+capabilities. The Skills bundle owns manifest validation, hashes, paths, loading
+and acting-window policy. Metadata keeps the ordinary size limit. Skills resource
+responses alone support 16 MiB of raw bytes / up to 512 contents, projecting text
+as exact UTF-8/base64 `blob` without newline or Unicode normalization. Their wire
+envelope stays below 24 MB for the host's existing 48 MB pipe. Ordinary tool and
+resource result limits stay at 1 MB. SDK SSE framing has a finite 100 MiB ceiling
+to receive worst-case escaped text before projection; that is not permission to
+return a larger ordinary result. The loader enforces aggregate skill limits.
+
+### Native host integration
+
+Before initialization, a host may register `mcp.interactions` as an
+`InteractionHandlers` object or a synchronous `factory(server_name)` returning one.
+Normal native tool/resource/prompt calls then drive those explicit callbacks
+within a whole-interaction deadline. Deferred input raises `InputRequired` with
+its typed `pending`, available for explicit resume.
+
+Mount registers `mcp.skills_clients` using the existing connected native clients;
+it preserves an already-installed `mcp.skills_policy`. `source_binding` and
+`observed_skill(uri)` expose opaque current source identity and exact observed
+manifest data for the host to validate with the shared Skills parser. They grant
+no consent. `observed_skill_versions(uri)` retains bounded historical manifests
+under the same source identity, solely to identify old skill text still in context
+and obtain reconsent; it is not proof that an old manifest is currently listed.
+The optional dynamically looked-up `mcp.skills_resource_guard` is
+async `(server, uri) -> synchronous_recheck | None`, evaluated at actual resource
+dispatch. The returned recheck runs immediately before send.
+
+The Skills bundle's shared policy and the owning CLI/Unified adapter must enforce
+concrete tool execution, future mounts and context-inheriting children. Registering
+an advisory hook alone is not enforcement. Without such host integration the
+module refuses skill activation before the body is delivered, while ordinary
+safe reads and unrelated calls remain available. Cleanup restores capabilities
+only when they still belong to this mount.
 
 Discovery is capability-aware, bounded and paginated (including empty cursors).
 Catalogs are connection-local; page `ttlMs` hints, including zero, are honored.

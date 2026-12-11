@@ -48,9 +48,17 @@ async def mount(coordinator: "ModuleCoordinator", config: dict[str, Any] | None 
     import sys
     manager = getattr(sys.modules[__name__], "MCPManager")(config or {}, coordinator)
     mounted = {}
+    previous_clients = coordinator.get_capability("mcp.skills_clients")
+    previous_policy = coordinator.get_capability("mcp.skills_policy")
+    owned_policy = None
+    skills_clients = None
 
     async def cleanup():
         coordinator.register_capability("mcp.ephemeral_ready", None)
+        if skills_clients is not None and coordinator.get_capability("mcp.skills_clients") is skills_clients:
+            coordinator.register_capability("mcp.skills_clients", previous_clients)
+        if owned_policy is not None and coordinator.get_capability("mcp.skills_policy") is owned_policy:
+            coordinator.register_capability("mcp.skills_policy", previous_policy)
         try:
             for name, wrapper in mounted.items():
                 if coordinator.get("tools", name) is wrapper:
@@ -61,6 +69,15 @@ async def mount(coordinator: "ModuleCoordinator", config: dict[str, Any] | None 
 
     try:
         await manager.start(ephemeral_servers=ephemeral)
+        skills_clients = dict(previous_clients or {})
+        if skills_clients.keys() & manager.clients.keys():
+            raise ValueError("MCP Skills server identities conflict")
+        skills_clients.update(manager.clients)
+        coordinator.register_capability("mcp.skills_clients", skills_clients)
+        if previous_policy is None:
+            from .native_features import UnavailableSkillsPolicy
+            owned_policy = UnavailableSkillsPolicy()
+            coordinator.register_capability("mcp.skills_policy", owned_policy)
         # Register all capabilities with the coordinator
         capabilities = manager.get_all_capabilities()
 

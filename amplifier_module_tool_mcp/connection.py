@@ -6,9 +6,10 @@ import asyncio
 import contextvars
 import copy
 import os
+import inspect
 import time
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import anyio
 import httpx2
@@ -23,9 +24,16 @@ from .diagnostics import private_diagnostics, protect_diagnostics
 from .http_approval import ApprovalSendStream, HTTPApprovalGuard
 from .results import bounded_result, wire
 from .schema import validate, validate_schema
+from .interaction import InteractionConnection, InteractionHandlers
+from .skills_transport import SkillsConnection
+from .tasks import TasksConnection, TasksExtension, CreateTaskResult, TASKS
+from .subscriptions import SubscriptionConnection
+from .events import EventsConnection
 
 _TOOL_RESULT = TypeAdapter(types.CallToolResult | types.InputRequiredResult)
+_TASK_TOOL_RESULT = TypeAdapter(types.CallToolResult | types.InputRequiredResult | CreateTaskResult)
 _SEND_GUARD = contextvars.ContextVar("mcp_dispatch_guard", default=None)
+_REQUEST_CAPABILITIES = contextvars.ContextVar("mcp_request_capabilities", default=None)
 _METHODS = {
     "list_tools", "list_resources", "list_resource_templates", "list_prompts",
     "read_resource", "get_prompt", "call_tool", "complete",
@@ -75,6 +83,7 @@ class _ReadStream:
             value = await self.stream.receive()
             if self.owner.incoming_guard:
                 self.owner.incoming_guard(getattr(value, "message", value))
+            self.owner._route_incoming(value, sender_context=getattr(self.stream, "last_context", None))
             return value
         except (anyio.EndOfStream, anyio.ClosedResourceError, anyio.BrokenResourceError):
             self.owner.failure = ConnectionClosed("MCP transport closed; work was not replayed")
@@ -92,8 +101,8 @@ class _ReadStream:
 
 
 class _SendStream:
-    def __init__(self, stream):
-        self.stream = stream
+    def __init__(self, stream, owner=None):
+        self.stream, self.owner = stream, owner
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -109,16 +118,56 @@ class _SendStream:
         guard = _SEND_GUARD.get()
         if guard and getattr(message.message, "id", None) is not None:
             guard()
-        await self.stream.send(message)
+        if self.owner:
+            if self.owner.config.get("transport", "stdio") == "stdio":
+                await self.owner._resource_dispatch(message.message)
+                if guard and getattr(message.message, "id", None) is not None:
+                    guard()
+            self.owner._route_outgoing(message)
+            message = self.owner._event_headers(message)
+        await self.stream.send(self._capabilities(message))
 
     def send_nowait(self, message):
         guard = _SEND_GUARD.get()
         if guard and getattr(message.message, "id", None) is not None:
             guard()
-        self.stream.send_nowait(message)
+        if self.owner:
+            if (self.owner.resource_guard is not None and
+                    getattr(message.message, "method", None) in ("resources/read", "resources/directory/read")):
+                raise ValueError("Resource authorization requires asynchronous dispatch")
+            self.owner._route_outgoing(message)
+            message = self.owner._event_headers(message)
+        self.stream.send_nowait(self._capabilities(message))
+
+    @staticmethod
+    def _capabilities(message):
+        # SDK 2.3 stamps a connection-wide snapshot. The transport adapter
+        # narrows only this typed outgoing request, never shared session state.
+        # SDK still owns IDs, framing, protocol/version/name headers and parsing.
+        profile = _REQUEST_CAPABILITIES.get()
+        rpc = message.message
+        if profile is None or not isinstance(rpc, types.JSONRPCRequest):
+            return message
+        params = copy.deepcopy(rpc.params or {})
+        meta = params.get("_meta", {})
+        key = "io.modelcontextprotocol/clientCapabilities"
+        if key not in meta:  # Legacy negotiated wire: no modern metadata.
+            return message
+        caps = dict(meta[key])
+        for name in ("elicitation", "sampling", "roots"):
+            caps.pop(name, None)
+        extensions = dict(caps.get("extensions") or {})
+        extensions.pop(TASKS, None)
+        extensions.update(profile.get("extensions") or {})
+        caps.pop("extensions", None)
+        if extensions:
+            caps["extensions"] = extensions
+        caps.update({k: v for k, v in profile.items() if k != "extensions"})
+        meta[key] = caps
+        return replace(message, message=rpc.model_copy(update={"params": params}))
 
 
-class Connection:
+class Connection(InteractionConnection, SkillsConnection, TasksConnection, SubscriptionConnection, EventsConnection):
     """Start one owned connection; await ``ready`` before requests.
 
     ``changed(connection, event)`` is async; events are ``catalog``/``closed``.
@@ -131,7 +180,7 @@ class Connection:
     def __init__(self, config, secrets=None, changed=None, auth=None, handshake_timeout=30,
                  *, extensions=(), request_hooks=(), response_hooks=(), before_request=None,
                  incoming_guard=None, catalog_ttl=300, inherit_environment=False,
-                 max_result_bytes=1_000_000):
+                 max_result_bytes=1_000_000, interaction_handlers=None, resource_guard=None):
         self.config, self.secrets = copy.deepcopy(config), dict(secrets or {})
         self.changed, self.auth = changed, auth
         self.handshake_timeout = handshake_timeout
@@ -140,6 +189,18 @@ class Connection:
         self.before_request, self.incoming_guard = before_request, incoming_guard
         self.catalog_ttl, self.inherit_environment = catalog_ttl, inherit_environment
         self.max_result_bytes = max_result_bytes
+        if interaction_handlers is not None and not isinstance(interaction_handlers, InteractionHandlers):
+            raise TypeError("Expected InteractionHandlers")
+        self.interaction_handlers = interaction_handlers
+        self.resource_guard = resource_guard
+        self._continuations, self._interactive_active = {}, {}
+        self._tasks = {}
+        self._stream_routes = {}
+        self._owned_routes = set()
+        self._events_catalog, self._event_pollers = {}, set()
+        self._observed_skills = {}
+        self._skill_history = {}
+        self._skill_history_bytes = 0
         self.server_name = config.get("name", config.get("id", "mcp"))
         self.url = config.get("url")
         self.queue = asyncio.Queue(maxsize=64)
@@ -153,6 +214,7 @@ class Connection:
         self._observations = 0
         self._catalog_zero_ttl = False
         self._effective_environment = None
+        self._opened_cwd = None
         self._authorization_context = None
         self._retired = False
         self._approval_http = self._approval_connection = None
@@ -180,6 +242,31 @@ class Connection:
         return {"config": self.config, "secrets": self.secrets,
                 "inherit_environment": self.inherit_environment}
 
+    @property
+    def source_binding(self):
+        if self._retired or not self.is_connected:
+            raise ConnectionClosed("MCP source is disconnected")
+        return self._interaction_binding()
+
+    async def _resource_dispatch(self, rpc):
+        if self.resource_guard is None or getattr(rpc, "method", None) not in ("resources/read", "resources/directory/read"):
+            return
+        binding, session = self.source_binding, self.session
+        uri = (getattr(rpc, "params", None) or {}).get("uri")
+        if not isinstance(uri, str):
+            raise ValueError("Resource request omitted URI")
+        recheck = await self.resource_guard(self.server_name, uri)
+        if recheck is not None:
+            if not callable(recheck):
+                raise ValueError("Resource guard must return a recheck callable or None")
+            checked = recheck()
+            if inspect.isawaitable(checked):
+                if inspect.iscoroutine(checked):
+                    checked.close()
+                raise ValueError("Resource recheck must be synchronous")
+        if binding != self.source_binding or session is not self.session:
+            raise ValueError("Resource authorization changed during dispatch")
+
     def approval_binding(self):
         if self._approval_http:
             return self._approval_http.describe()
@@ -196,6 +283,8 @@ class Connection:
     async def _catalog_changed(self):
         self.catalog_epoch += 1
         self._catalog.clear()
+        self._events_catalog.clear()
+        self._observed_skills.clear()
         self.catalog_deadline = 0
         if self.changed:
             await self.changed(self, "catalog")
@@ -231,7 +320,8 @@ class Connection:
                                  "response": list(self.response_hooks)}))
                 self._approval_http = HTTPApprovalGuard(self, http)
                 streams = await stack.enter_async_context(streamable_http_client(
-                    self.url, http_client=self._approval_http.transport))
+                    self.url, http_client=self._approval_http.transport,
+                    max_sse_event_size=104_857_600))
                 read, write = streams[:2]
                 self._get_session_id = streams[2] if len(streams) == 3 else None
                 write = ApprovalSendStream(write, self._approval_http)
@@ -241,6 +331,7 @@ class Connection:
                 env = (dict(os.environ) if self.inherit_environment
                        else get_default_environment()) | self.secrets
                 self._effective_environment = env
+                self._opened_cwd = self.config.get("cwd") or os.getcwd()
                 errlog = stack.enter_context(open(os.devnull, "w"))
                 read, write = await stack.enter_async_context(stdio_client(
                     StdioServerParameters(command=self.config["command"],
@@ -248,7 +339,7 @@ class Connection:
                                           cwd=self.config.get("cwd")), errlog=errlog))
             else:
                 raise ValueError("Use stdio or streamable-http transport")
-            yield _ReadStream(read, self), _SendStream(write)
+            yield _ReadStream(read, self), _SendStream(write, self)
 
     async def _listen(self):
         from mcp.client.subscriptions import ListenNotSupportedError
@@ -276,7 +367,7 @@ class Connection:
                 # Timeout the handshake, not the lifetime of the SDK cancel scope.
                 async with asyncio.timeout(self.handshake_timeout):
                     client = await stack.enter_async_context(Client(
-                        self._transport(), extensions=self.extensions,
+                        self._transport(), extensions=(*self.extensions, TasksExtension()),
                         message_handler=self._message, cache=None))
                 self.client = client
                 self._protocol_version = client.protocol_version
@@ -330,6 +421,10 @@ class Connection:
             if listener:
                 listener.cancel()
                 await asyncio.gather(listener, return_exceptions=True)
+            for route in list(self._owned_routes):
+                await route.close()
+            for poller in list(self._event_pollers):
+                await poller.close()
             self.client = None
             self._approval_http = self._approval_connection = None
             pending = [current] if current else []
@@ -350,6 +445,41 @@ class Connection:
         if guard:
             guard()
 
+    async def _extension_request(self, request, adapter, *, timeout=30, dispatch_guard=None,
+                                 capabilities=None, progress_callback=None, result_projector=None):
+        from .interaction import finite_timeout
+        finite_timeout(timeout)
+        await asyncio.shield(self.ready)
+        client = self.client
+        binding = self._interaction_binding()
+        def current():
+            self._check_dispatch(client, None, dispatch_guard)
+            if self._interaction_binding() != binding:
+                raise ValueError("MCP request identity changed")
+        current()
+        token = _SEND_GUARD.set(current)
+        profile = _REQUEST_CAPABILITIES.set(capabilities or {})
+        self._observations += int(dispatch_guard is not None)
+        try:
+            async with asyncio.timeout(timeout):
+                if self.before_request:
+                    await self.before_request(client, request.method, (), wire(request.params))
+                current()
+                scope = (self._approval_http.request(request, before_send=current)
+                         if self._approval_http else nullcontext())
+                with scope:
+                    value = await client.session.send_request(request, adapter, progress_callback=progress_callback)
+            current()
+            if result_projector is not None:
+                projected = await asyncio.to_thread(result_projector, value)
+                current()
+                return projected
+            return bounded_result(value, self.max_result_bytes)
+        finally:
+            self._observations -= int(dispatch_guard is not None)
+            _SEND_GUARD.reset(token)
+            _REQUEST_CAPABILITIES.reset(profile)
+
     async def _invoke(self, method, args, kwargs, epoch, guard):
         client = self.client
         epoch = self.catalog_epoch if epoch is None else epoch
@@ -359,6 +489,11 @@ class Connection:
         self._observations += int(guard is not None)
         token = private_diagnostics.set(True)
         send_token = None
+        invocation = kwargs.get("_invocation")
+        profile_token = _REQUEST_CAPABILITIES.set(
+            {**invocation.handlers.capabilities(),
+             **({"extensions": {TASKS: {}}} if invocation.task_requested and self.tasks_supported else {})}
+            if invocation else {})
         try:
             if self.before_request:
                 await self.before_request(client, method, args, kwargs)
@@ -368,6 +503,11 @@ class Connection:
                 tool = self._tools.get(name)
                 if tool is None:
                     raise CatalogChanged("Discover this MCP tool before invoking it")
+                if invocation:
+                    if invocation.tool_definition is None:
+                        invocation.tool_definition = copy.deepcopy(tool)
+                    elif invocation.tool_definition != tool:
+                        raise CatalogChanged("MCP continuation tool contract changed")
                 await validate(tool["inputSchema"], arguments)
                 if time.monotonic() >= self.catalog_deadline or self.auth or self.request_hooks:
                     # Revalidate expired/uncacheable discovery for this call, not
@@ -389,7 +529,8 @@ class Connection:
                         if self.approval_binding() != approval.binding:
                             raise ValueError("MCP approval changed before send")
                 send_token = _SEND_GUARD.set(before_send)
-                scope = (self._approval_http.call(name, arguments, approval, before_send=before_send)
+                scope = (self._approval_http.call(name, arguments, approval, before_send=before_send,
+                                                  continuation=invocation is not None)
                          if self._approval_http else nullcontext())
                 # Public low-level SDK API: stamps protocol/parameter headers and
                 # validates protocol shape, without Client.call_tool's relist/resend
@@ -397,11 +538,18 @@ class Connection:
                 with scope:
                     result = await client.session.send_request(
                         types.CallToolRequest(params=types.CallToolRequestParams(
-                            name=name, arguments=arguments, _meta=kwargs.get("meta"))),
-                        _TOOL_RESULT,
-                        request_read_timeout_seconds=kwargs.get("read_timeout_seconds"))
+                            name=name, arguments=arguments, _meta=kwargs.get("meta"),
+                            input_responses=kwargs.get("input_responses"),
+                            request_state=kwargs.get("request_state"))),
+                        _TASK_TOOL_RESULT if invocation and invocation.task_requested and self.tasks_supported else _TOOL_RESULT,
+                        request_read_timeout_seconds=kwargs.get("read_timeout_seconds"),
+                        progress_callback=kwargs.get("progress_callback"))
                 if isinstance(result, types.InputRequiredResult):
+                    if invocation:
+                        return result
                     raise InputRequired("MCP requires interactive input; this host has no handler")
+                if isinstance(result, CreateTaskResult):
+                    return result
                 data = bounded_result(result, self.max_result_bytes)
                 if not result.is_error and tool.get("outputSchema") is not None:
                     if "structuredContent" not in data:
@@ -410,7 +558,26 @@ class Connection:
                 return data
             self._check_dispatch(client, epoch, guard)
             send_token = _SEND_GUARD.set(lambda: self._check_dispatch(client, epoch, guard))
-            if method.startswith("list_"):
+            if invocation and method in ("get_prompt", "read_resource"):
+                if method == "get_prompt":
+                    request = types.GetPromptRequest(params=types.GetPromptRequestParams(
+                        name=args[0], arguments=args[1] if len(args) > 1 else None,
+                        input_responses=kwargs.get("input_responses"),
+                        request_state=kwargs.get("request_state")))
+                    adapter = TypeAdapter(types.GetPromptResult | types.InputRequiredResult)
+                else:
+                    request = types.ReadResourceRequest(params=types.ReadResourceRequestParams(
+                        uri=args[0], input_responses=kwargs.get("input_responses"),
+                        request_state=kwargs.get("request_state")))
+                    adapter = TypeAdapter(types.ReadResourceResult | types.InputRequiredResult)
+                scope = (self._approval_http.request(request, before_send=lambda: self._check_dispatch(client, epoch, guard))
+                         if self._approval_http else nullcontext())
+                with scope:
+                    result = await client.session.send_request(
+                        request, adapter, progress_callback=kwargs.get("progress_callback"))
+                if isinstance(result, types.InputRequiredResult):
+                    return result
+            elif method.startswith("list_"):
                 cursor = kwargs.get("cursor")
                 result = await getattr(client.session, method)(
                     params=types.PaginatedRequestParams(cursor=cursor) if cursor is not None else None)
@@ -418,6 +585,7 @@ class Connection:
                 result = await getattr(client.session, method)(*args, **kwargs)
             return bounded_result(result, self.max_result_bytes)
         finally:
+            _REQUEST_CAPABILITIES.reset(profile_token)
             if send_token is not None:
                 _SEND_GUARD.reset(send_token)
             private_diagnostics.reset(token)
@@ -518,6 +686,16 @@ class Connection:
         return await self._all("prompts", **limits)
 
     async def close(self):
+        for poller in list(self._event_pollers):
+            await poller.close()
+        for route in list(self._owned_routes):
+            await route.close()
+        self._continuations.clear()
+        active = [t for t in self._interactive_active.values() if t is not asyncio.current_task()]
+        for t in active:
+            t.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
         if not self.task.done():
             self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
