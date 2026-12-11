@@ -278,6 +278,9 @@ async def test_host_sources_start_both_transports_despite_project_shadowing(
         "http",
         "https://trusted.invalid/mcp",
         {"Authorization": "Bearer synthetic-only"},
+        interaction_handlers=None,
+        interaction_context="native",
+        resource_guard=manager._resource_guard,
     )
     for client in (stdio, http):
         client.return_value.connect.assert_awaited_once()

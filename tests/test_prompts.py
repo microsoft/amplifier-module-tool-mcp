@@ -2,6 +2,7 @@
 
 import pytest
 from amplifier_core import ToolResult
+from mcp.types import GetPromptResult
 from amplifier_module_tool_mcp.prompt_wrapper import MCPPromptWrapper
 
 
@@ -19,19 +20,8 @@ class MockMCPClient:
         self.last_prompt_name = name
         self.last_arguments = arguments
 
-        # Return mock result
-        class MockMessage:
-            role = "user"
-
-            class Content:
-                text = f"Filled prompt: {name} with args {arguments}"
-
-            content = Content()
-
-        class MockResult:
-            messages = [MockMessage()]
-
-        return MockResult()
+        return GetPromptResult(messages=[{"role": "user", "content": {
+            "type": "text", "text": f"Filled prompt: {name} with args {arguments}"}}])
 
 
 @pytest.fixture
@@ -174,26 +164,9 @@ async def test_prompt_message_extraction(mock_hooks):
 
     class ComplexMessageClient:
         async def get_prompt(self, name: str, arguments: dict):
-            class Message1:
-                role = "system"
-
-                class Content:
-                    text = "System message"
-
-                content = Content()
-
-            class Message2:
-                role = "user"
-
-                class Content:
-                    text = "User message"
-
-                content = Content()
-
-            class MockResult:
-                messages = [Message1(), Message2()]
-
-            return MockResult()
+            return GetPromptResult(messages=[
+                {"role": "assistant", "content": {"type": "text", "text": "Assistant message"}},
+                {"role": "user", "content": {"type": "text", "text": "User message"}}])
 
     client = ComplexMessageClient()
     prompt_def = {"name": "test", "description": "Test", "arguments": []}
@@ -205,8 +178,8 @@ async def test_prompt_message_extraction(mock_hooks):
     assert result.success
     assert isinstance(result.output, dict)
     assert "messages" in result.output
-    assert "[system]" in result.output["messages"]
-    assert "System message" in result.output["messages"]
+    assert "[assistant]" in result.output["messages"]
+    assert "Assistant message" in result.output["messages"]
     assert "[user]" in result.output["messages"]
     assert "User message" in result.output["messages"]
 

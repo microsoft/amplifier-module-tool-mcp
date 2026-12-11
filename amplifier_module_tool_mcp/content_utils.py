@@ -66,14 +66,15 @@ def extract_text_from_mcp_content(content_items: Any) -> str:
             elif isinstance(item, dict) and "text" in item:
                 parts.append(str(item["text"]))
             else:
-                parts.append(str(item))
+                kind = item.get("type", "content") if isinstance(item, dict) else getattr(item, "type", "content")
+                parts.append(f"[MCP {kind}: preserved in mcp_result]")
         return "\n".join(parts)
     
     # Single item
     if hasattr(content_items, "text"):
         return str(content_items.text)
     
-    return str(content_items)
+    return "[MCP content: preserved in mcp_result]"
 
 
 def extract_text_from_mcp_resource(content_items: Any) -> str:

@@ -4,6 +4,7 @@ import json
 
 import pytest
 from amplifier_core import ToolResult
+from mcp.types import ReadResourceResult
 from amplifier_module_tool_mcp.resource_wrapper import MCPResourceWrapper
 
 
@@ -19,14 +20,7 @@ class MockMCPClient:
         self.call_count += 1
         self.last_uri = uri
 
-        # Return mock result
-        class MockContent:
-            text = f"Resource content from {uri}"
-
-        class MockResult:
-            contents = [MockContent()]
-
-        return MockResult()
+        return ReadResourceResult(contents=[{"uri": uri, "text": f"Resource content from {uri}"}])
 
 
 @pytest.fixture
@@ -149,16 +143,8 @@ async def test_resource_content_extraction(mock_hooks):
 
     class MultiContentClient:
         async def read_resource(self, uri: str):
-            class TextContent:
-                text = "Text part"
-
-            class BlobContent:
-                blob = b"binary data"
-
-            class MockResult:
-                contents = [TextContent(), BlobContent()]
-
-            return MockResult()
+            return ReadResourceResult(contents=[
+                {"uri": uri, "text": "Text part"}, {"uri": uri, "blob": "YmluYXJ5IGRhdGE="}])
 
     client = MultiContentClient()
     resource_def = {

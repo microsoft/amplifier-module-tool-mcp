@@ -1,5 +1,12 @@
 # Gap Analysis — `amplifier-module-tool-mcp` vs MCP spec 2026-07-28
 
+> Historical audit, superseded for current implementation by README.md's
+> "Protocol and SDK support" section. In particular the installed SDK already
+> implements parameter-header mirroring/filtering; the older missing-feature
+> assertions below must not be used as a current conformance report. The shared
+> client now requires SDK 2.3 and owns bounded discovery/validation and injected
+> OAuth integration. The historical evidence below is retained, not rerun.
+
 **Date:** 2026-07-29
 **Module version:** 0.2.2
 **Target spec revision:** 2026-07-28

@@ -11,7 +11,8 @@ from amplifier_module_tool_mcp.content_utils import (
     extract_text_from_mcp_resource,
     truncate_content_if_needed,
 )
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError
+from mcp.shared.exceptions import MCPError
+from .results import bounded_result, native_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -107,12 +108,12 @@ class MCPResourceWrapper:
             # Read resource from MCP server
             result = await self.client.read_resource(uri)
 
-            # Extract content from result with size protection
+            raw = bounded_result(result, self.max_content_size)
             content, was_truncated = self._extract_content(result)
 
             # ToolResult.output must be a dict, not a string
             # Include MCP metadata for better log viewer experience
-            return ToolResult(
+            return native_tool_result(
                 success=True,
                 output={
                     "uri": uri,
@@ -121,13 +122,14 @@ class MCPResourceWrapper:
                     "mcp_resource": self.resource_uri,
                     "content_size_chars": len(content),
                     "content_truncated": was_truncated,
+                    "mcp_result": raw,
                 },
             )
 
-        except MCPProtocolError as e:
+        except MCPError as e:
             logger.error(
                 f"MCP resource '{self.name}' read failed with protocol error "
-                f"{e.code}: {e.explanation}"
+                f"{e.code}"
             )
             error_msg = str(e)
             return ToolResult(
@@ -139,7 +141,6 @@ class MCPResourceWrapper:
                     "mcp_resource": self.resource_uri,
                     "mcp_error_code": e.code,
                     "mcp_error_data": e.data,
-                    "mcp_error_explanation": e.explanation,
                 },
             )
 

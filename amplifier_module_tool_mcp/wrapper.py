@@ -11,7 +11,8 @@ from amplifier_module_tool_mcp.content_utils import (
     extract_text_from_mcp_content,
     truncate_content_if_needed,
 )
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError, sdk_field
+from mcp.shared.exceptions import MCPError
+from .results import bounded_result, native_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -90,25 +91,25 @@ class MCPToolWrapper:
             # Call tool on MCP server
             result = await self.client.call_tool(self.tool_name, input)
 
-            # Extract content from result with size protection
+            # Bound the entire value before extraction: structured data, metadata
+            # and typed media must not bypass the text budget.
+            raw = bounded_result(result, self.max_content_size)
             content, was_truncated = self._extract_content(result)
 
             # structuredContent (1.x) / structured_content (2.x) is genuinely
             # optional -- a server may simply not return it -- so this reads
             # with a default rather than the fail-loud (no-default) form used
             # for fields that are merely renamed, not optional.
-            structured_content = sdk_field(
-                result, "structured_content", "structuredContent", default=None
-            )
+            structured_content = raw.get("structuredContent")
             # Tool execution failure is a valid MCP result, distinct from a
             # JSON-RPC error or failed transport. isError is optional on wire.
-            is_error = sdk_field(result, "is_error", "isError", default=False)
+            is_error = raw.get("isError", False)
             if type(is_error) is not bool:
                 raise ValueError("Unsupported MCP isError shape: expected boolean")
 
             # ToolResult.output must be a dict, not a string
             # Include MCP metadata for better log viewer experience
-            return ToolResult(
+            return native_tool_result(
                 success=not is_error,
                 output={
                     "content": content,
@@ -117,6 +118,7 @@ class MCPToolWrapper:
                     "content_size_chars": len(content),
                     "content_truncated": was_truncated,
                     "structured_content": structured_content,
+                    "mcp_result": raw,
                 },
                 error={
                     "message": "MCP server returned isError; inspect output evidence",
@@ -128,12 +130,12 @@ class MCPToolWrapper:
                 else None,
             )
 
-        except MCPProtocolError as e:
+        except MCPError as e:
             # A well-formed JSON-RPC protocol error from the server (real
             # error code), as opposed to a transport failure. Surface the
             # code/data/explanation so a caller can distinguish the two.
             logger.error(
-                f"MCP tool '{self.name}' failed with protocol error {e.code}: {e.explanation}"
+                f"MCP tool '{self.name}' failed with protocol error {e.code}"
             )
             error_msg = str(e)
             return ToolResult(
@@ -145,7 +147,6 @@ class MCPToolWrapper:
                     "mcp_tool": self.tool_name,
                     "mcp_error_code": e.code,
                     "mcp_error_data": e.data,
-                    "mcp_error_explanation": e.explanation,
                 },
             )
 

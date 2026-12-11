@@ -1,13 +1,12 @@
 """Tests for MCP tool wrapper."""
 
 import json
-from typing import ClassVar
 
 import pytest
 from amplifier_core import ToolResult
 from mcp.types import CallToolResult
 
-from amplifier_module_tool_mcp.sdk_compat import MCPProtocolError
+from mcp.shared.exceptions import MCPError
 from amplifier_module_tool_mcp.wrapper import MCPToolWrapper
 
 
@@ -25,14 +24,7 @@ class MockMCPClient:
         self.last_tool_name = tool_name
         self.last_arguments = arguments
 
-        # Return mock result
-        class MockResult:
-            class MockContent:
-                text = "Mock tool output"
-
-            content = [MockContent()]
-
-        return MockResult()
+        return CallToolResult(content=[{"type": "text", "text": "Mock tool output"}])
 
 
 @pytest.mark.asyncio
@@ -66,6 +58,51 @@ async def test_wrapper_execute(sample_tool_def, mock_hooks):
     assert client.call_count == 1
     assert client.last_tool_name == "test_tool"
     assert client.last_arguments == {"input": "test"}
+
+
+@pytest.mark.asyncio
+async def test_native_images_use_typed_core_content_without_text_base64(sample_tool_def, mock_hooks):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII="
+    class ImageClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[{"type": "image", "mimeType": "image/png", "data": png}],
+                                  _meta={"ui": {"resourceUri": "ui://fixture"}})
+    result = await MCPToolWrapper("fixture", sample_tool_def, ImageClient(), mock_hooks).execute({})
+    assert result.success
+    assert result.content[1].type == "image"
+    dumped = result.model_dump()
+    assert dumped["content"][1]["source"]["data"] == png
+    assert png not in result.get_serialized_output()
+    assert png not in dumped["content"][0]["text"]
+    assert result.output["mcp_result"]["_meta"]["ui"]["resourceUri"] == "ui://fixture"
+
+
+@pytest.mark.asyncio
+async def test_structured_content_cannot_bypass_native_size_limit(sample_tool_def, mock_hooks):
+    class LargeClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[], structured_content={"large": "x" * 10000})
+    result = await MCPToolWrapper("fixture", sample_tool_def, LargeClient(), mock_hooks,
+                                  max_content_size=100).execute({})
+    assert not result.success
+    assert "size limit" in result.error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("business", [
+    {"type": "image", "data": "not media"},
+    {"type": "image", "data": "not media", "mimeType": "business/value"},
+    {"content": [{"type": "image", "data": "nested business data"}]},
+])
+async def test_image_shaped_business_json_is_not_protocol_media(sample_tool_def, mock_hooks, business):
+    class BusinessClient:
+        async def call_tool(self, *args):
+            return CallToolResult(content=[], structured_content=business, _meta=business)
+    result = await MCPToolWrapper("fixture", sample_tool_def, BusinessClient(), mock_hooks).execute({})
+    assert result.success and result.content is None
+    assert result.output["structured_content"] == business
+    assert result.output["mcp_result"]["structuredContent"] == business
+    assert result.output["mcp_result"]["_meta"] == business
 
 
 @pytest.mark.asyncio
@@ -127,14 +164,8 @@ async def test_wrapper_execute_surfaces_structured_content(sample_tool_def, mock
 
     class StructuredResultClient:
         async def call_tool(self, tool_name: str, arguments: dict):
-            class MockContent:
-                text = "text form"
-
-            class MockResult:
-                content: ClassVar[list] = [MockContent()]
-                structured_content: ClassVar[dict] = {"result": 5}
-
-            return MockResult()
+            return CallToolResult(content=[{"type": "text", "text": "text form"}],
+                                  structured_content={"result": 5})
 
     client = StructuredResultClient()
     wrapper = MCPToolWrapper("test-server", sample_tool_def, client, mock_hooks)
@@ -179,12 +210,10 @@ async def test_wrapper_execute_surfaces_mcp_protocol_error(sample_tool_def, mock
 
     class ProtocolFailingClient:
         async def call_tool(self, tool_name: str, arguments: dict):
-            raise MCPProtocolError(
-                "Tool execution failed: missing capability",
+            raise MCPError(
                 code=-32021,
                 message="missing capability",
                 data={"requiredCapabilities": ["elicitation"]},
-                explanation="MissingRequiredClientCapability: ...",
             )
 
     client = ProtocolFailingClient()
@@ -197,7 +226,6 @@ async def test_wrapper_execute_surfaces_mcp_protocol_error(sample_tool_def, mock
     assert result.error is not None
     assert result.error["mcp_error_code"] == -32021
     assert result.error["mcp_error_data"] == {"requiredCapabilities": ["elicitation"]}
-    assert "MissingRequiredClientCapability" in result.error["mcp_error_explanation"]
 
 
 @pytest.mark.asyncio

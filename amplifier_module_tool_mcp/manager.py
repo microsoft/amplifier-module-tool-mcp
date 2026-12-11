@@ -208,6 +208,9 @@ class MCPManager:
             env,
             verbose_servers=self.verbose_servers,
             server_log_dir=self.server_log_dir,
+            interaction_handlers=self._interaction_handlers(server_name),
+            interaction_context=getattr(self.coordinator, "session_id", None) or "native",
+            resource_guard=self._resource_guard,
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
@@ -233,9 +236,20 @@ class MCPManager:
         # Create and connect client
         client = MCPStreamableHTTPClient(
             server_name, url, headers,
+            interaction_handlers=self._interaction_handlers(server_name),
+            interaction_context=getattr(self.coordinator, "session_id", None) or "native",
+            resource_guard=self._resource_guard,
             **({"redact_connection_details": True} if ephemeral else {}),
         )
         await self._connect_client(server_name, client)
+
+    async def _resource_guard(self, server, uri):
+        guard = self.coordinator.get_capability("mcp.skills_resource_guard")
+        return await guard(server, uri) if guard is not None else None
+
+    def _interaction_handlers(self, server):
+        handlers = self.coordinator.get_capability("mcp.interactions")
+        return handlers(server) if callable(handlers) else handlers
 
     async def _connect_client(
         self, server_name: str, client: MCPClient | MCPStreamableHTTPClient

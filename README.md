@@ -4,15 +4,17 @@ Modular capability that adds Model Context Protocol (MCP) server integration to 
 
 ## Overview
 
-This module enables Amplifier to connect to MCP servers and expose their capabilities (Tools, Resources, Prompts) to LLM agents. Connect to any MCP-compatible server and make its tools available to your AI agents.
+This module connects Amplifier to MCP servers and exposes tools, resources and
+prompts, with explicit host APIs for supported modern interactions and extensions.
+Features are negotiated individually; this is not a universal MCP conformance claim.
 
 **What You Get:**
 - 🔌 **Multi-server orchestration** - Connect to multiple MCP servers simultaneously
 - 🚀 **Dual transport support** - stdio and Streamable HTTP
-- 🔄 **Auto-reconnection** - Exponential backoff with circuit breaker for resilience
-- 🛡️ **Content protection** - Automatic truncation to prevent context exhaustion
+- **Explicit recovery** - Failed application calls are never automatically replayed
+- **Content protection** - Aggregate result bounds cover text, structured data and media
 - 📊 **Health monitoring** - Track server status and connection health
-- 🔇 **Clean console** - Server logs saved to files, not cluttering output
+- **Private diagnostics** - Child stderr is suppressed; SDK diagnostics are redacted
 
 **Version:** 0.3.1
 
@@ -37,7 +39,9 @@ it does not cancel unrelated calls on the connection.
 Custom HTTP auth flows and URL credentials do not offer this optional binding.
 An approved call cannot follow a redirect or resend: a new request needs a new
 approval decision. Refusing a later send does not undo a request already sent.
-Ordinary unbound calls retain the SDK's auth and redirect behavior. Hosts must
+Ordinary unbound compatibility calls retain the SDK's auth and redirect behavior.
+New explicit interactive and extension requests are single-send even without an
+optional approval scope; authentication or redirection cannot replay them. Hosts must
 keep older HTTP clients without the send-authorization capability Once-only.
 
 The scope checks the exact session and request before reconnect and immediately
@@ -71,11 +75,9 @@ The two public clients accept these optional keyword-only constructor arguments:
 - `discovery="all"`: discover tools, resources and prompts as before. `"tools"`
   retains paginated tool discovery and leaves resources/prompts empty without
   requesting those capabilities.
-- `read_timeout_seconds=None`: omit the session timeout override, preserving SDK
-  defaults. A positive finite number sets the public SDK session read timeout
-  (seconds on SDK 2.x, converted to `timedelta` on supported SDK 1.x). It does not
-  renew a deadline or add retries; the HTTP connection handshake remains bounded
-  by the existing 30-second limit.
+- `read_timeout_seconds=None`: use the adapter's 60-second invocation timeout.
+  A positive finite number sets that invocation deadline. A timeout never renews
+  a deadline or replays a call; the connection handshake is bounded by 30 seconds.
 
 `MCPClient` (stdio) additionally accepts:
 
@@ -83,21 +85,21 @@ The two public clients accept these optional keyword-only constructor arguments:
   An explicit absolute path is copied at construction and passed to the child.
 - `inherit_environment=True`: merge the parent environment at connection time
   with the supplied `env`, as before. `False` copies `env` at construction and
-  suppresses inherited parent values. Because the SDK overlays its own public
-  default environment, unspecified `DEFAULT_INHERITED_ENV_VARS` are passed as
-  empty strings, not omitted. Explicit values override those blanks. Neither
+  limits inheritance to the SDK's platform allowlist (including PATH/HOME for
+  executable lookup), rather than copying ambient credentials. Explicit values
+  override those defaults. Neither
   mode changes the host process environment or working directory.
 
 Both clients also accept `call_tool(name, arguments, reconnect=False)`. This
 requires the currently connected session to remain identical through SDK
-admission and refuses with `ValueError` before invocation if it is missing or
-changed. It never reconnects. The default `reconnect=True` retains the existing
-behavior. This option applies to ordinary calls too; it adds no persistent
+admission and refuses before invocation if it is missing or changed. It never
+reconnects. The default `reconnect=True` can establish the initial connection,
+but a lost connection requires explicit disconnect/connect. This adds no persistent
 permission or unscoped HTTP final-send guarantee. Raw SDK results and existing
-structured `MCPProtocolError` mapping are unchanged.
+SDK `MCPError` code/message/data are preserved without a second error mapping.
 
-Nondefault client settings participate in connection binding checks. Default
-settings preserve existing binding keys. Hosts must require a module release
+Client settings participate in connection binding checks. The shared engine
+changes binding fingerprints; hosts must not reuse old keys. Require a module release
 that exposes these APIs before using them; an unsupported keyword or unverifiable
 binding cannot be treated as reusable approval support.
 
@@ -137,33 +139,257 @@ pass credentials in headers or environment values, not in endpoint URLs.
 
 ## Protocol and SDK support
 
-The MCP spec revision this module speaks is determined by the installed `mcp` SDK:
+Requires **`mcp>=2.3,<3`**. The official SDK owns negotiation (modern 2026-07-28
+with its supported handshake fallback), protocol headers, parameter-header mapping,
+and invalid-annotation filtering. SDK 2.3 also preserves explicit structured null.
+Our SDK1 field/error compatibility, `logging/setLevel`, arbitrary retry helpers and
+circuit-breaker plumbing have been removed. Legacy HTTP+SSE transport is not
+supported; SSE responses within Streamable HTTP remain supported by the SDK.
 
-| Installed SDK | Protocol negotiated |
-|---|---|
-| `mcp>=2.0` | **2026-07-28** — the stateless protocol. Negotiated via `server/discover`; no `initialize` handshake; every request carries `_meta`. |
-| `mcp>=1.24,<2` | Handshake-era protocol (2025-11-25 on `mcp` 1.29.0), negotiated via `initialize`. The degradation is logged once per process at WARNING. |
+`amplifier_module_tool_mcp.connection.Connection` is reusable without importing
+Amplifier Core. Its constructor takes copied configuration/secrets plus optional
+extensions, HTTP hooks, async `before_request`, synchronous `incoming_guard` and
+per-request `dispatch_guard` callbacks. Await `ready` for protocol/server info,
+capabilities and instructions, then use `request`, `all_tools`, `all_resources`,
+`all_prompts` and `close`. `interrupt` is an explicitly authorized concurrent call
+on the same session; the host decides which tool may use it.
 
-`mcp<1.24` is not supported — the `streamable_http_client` symbol does not exist under
-that name in earlier releases, so the module fails at import.
+### Modern interactive and extension APIs
 
-**This is not full 2026-07-28 conformance.** On `mcp>=2.0` the module negotiates and
-speaks protocol 2026-07-28 — `server/discover` era detection, `_meta` on every request,
-the required HTTP headers, cursor-following pagination — but several obligations are
-not implemented, including one the spec makes a client **MUST**:
+These APIs use the existing connection and SDK 2.3 request dispatcher. They do not
+start another client, invoke models, open browsers, persist credentials or grant
+permission. The host owns presentation, consent, private persistence and execution
+policy. Callbacks and remote content are data, not authority to run another tool.
 
-- `x-mcp-header` mirroring and the `tools/list` exclusion rule it implies (a client MUST)
-- `resultType` handling and MRTR / elicitation
-- `subscriptions/listen` and all server→client notification handling
-- cache hints (`ttlMs` / `cacheScope`)
-- OAuth authorization (static config headers only)
+**Elicitation / multi-round-trip requests (2026-07-28):**
 
-Note also that under Amplifier's default logging configuration only WARNING and above
-is shown, so the negotiated protocol version — logged at INFO — is not visible to the
-user unless the connection degraded to the legacy handshake.
+```python
+from amplifier_module_tool_mcp.interaction import InteractionHandlers, validate_input
 
-See [`docs/GAP_ANALYSIS.md`](docs/GAP_ANALYSIS.md) for the per-obligation conformance
-table, what was actually executed to verify it, and what remains unverified.
+async def form(pending, input_id, params):
+    # params.message / params.requested_schema are untrusted server content.
+    # Return None to defer to an existing host UI, without resuming the RPC.
+    return None
+
+result = await connection.invoke_tool(
+    "choose", {}, context="host-operation-id",
+    handlers=InteractionHandlers(form=form),
+)
+# Explicitly submit a decision for exactly this pending round:
+if result.kind == "input_required":
+    result = await connection.resume(
+        result.pending.continuation_id,
+        {"server-input-id": {"action": "decline"}},
+        context="host-operation-id",
+    )
+```
+
+`InvocationResult.kind` is `complete`, `input_required` or `task`; its fields
+include `invocation_id`, `context`, `revision` and respectively `result`, `pending`
+or `task`. `PendingInput` exposes typed `input_requests`, a continuation ID, a
+local expiry and supported-mode flag. Opaque server `requestState` stays private
+inside the connection and is echoed unchanged only on explicit resume. Each
+round obtains a fresh SDK request ID; that is **not** an idempotency guarantee.
+Repeated/stale/foreign submissions fail locally. Schema failures affect that
+call, not unrelated work. `abandon` forgets local input; it does not undo effects.
+
+`InteractionHandlers` supports **form and URL only**. Return SDK `ElicitResult`
+or a dictionary with `action: accept|decline|cancel`; accepted forms include
+`content`, URL decisions do not. A URL acceptance is navigation consent, not
+proof of authorization/payment completion. No URL is opened or prefetched here.
+`validate_input(schema, content)` reuses the bounded offline validator without
+echoing values in errors. `resolve_inputs` explicitly invokes host callbacks but
+does not send a continuation. `invoke_resource` and `invoke_prompt` have the same
+round semantics. Deprecated roots and sampling are not advertised or implemented.
+
+Capabilities are narrowed per request to the selected handlers/extensions using
+the typed transport adapter, not by mutating shared SDK session state. An optional
+`progress` callback receives a `ProgressEvent` bound to invocation/context/round.
+Late, duplicate or decreasing progress is ignored; progress never renews the
+deadline or proves completion. Per-invocation cancellation leaves unrelated
+requests usable. Lost outcomes are never automatically replayed.
+Hosts may pass a fresh `DispatchStatus` to an initial invocation. Its `started`
+flag becomes true immediately before handing the request to the SDK. A false
+flag proves that this invocation was not handed off, not absence of separate
+discovery/authentication traffic. A true flag is not a delivery acknowledgement;
+transport refusals and lost responses still require conservative handling.
+
+**Tasks (`io.modelcontextprotocol/tasks`, published 2026-07-28):**
+`invoke_tool(..., task=True)` accepts either synchronous completion or a flat
+modern task handle. No task augmentation is offered for resource/prompt calls.
+Use `task_get(handle_id, context=...)`, `task_update(handle_id, responses, ...)`
+and `task_cancel(handle_id, ...)`. Update/cancel acknowledgements do not change
+the observed status: cancellation may lose a race to completion. `task_get`
+returns the original result in the completed detail; `isError` still means a
+completed tool execution, not a failed task. Output validation uses the original
+captured tool contract, even if discovery later changes.
+
+Handles are bounded, source/context-bound, expire from server creation time and
+retain submitted input IDs and uncertain mutation state. `export_task` /
+`restore_task` are private host persistence helpers, not global enumeration.
+Restoring a known task preserves its existing mutation state. After reconnect,
+recover by reading the existing task, never starting the original tool again.
+Hosts should honor the current `poll_interval_ms` when scheduling reads.
+`known_tasks` lists local handles only; legacy `tasks/list` and `tasks/result`
+are not used. Task progress is status/statusMessage, not core call progress.
+The 128-slot owner reserves capacity before task-augmented invocation, including
+pending input rounds. Expired handles are pruned; at most 32 terminal receipts
+are retained, and terminal receipts may yield space to active work. Pruning
+changes local retention only, never remote execution. Hosts must not replace a
+completed result with a persistence error or replay expired tasks.
+The default durable namespace retains exact configuration/authorization/environment
+identity. A trusted host may override `durable_source_binding` only when it has
+authenticated account attestation; this affects explicit task recovery, never
+live invocation/continuation/transport fences. Without that proof, changed
+credentials or stdio environment still refuse old task recovery.
+
+**Subscriptions and Events:** `subscribe(SubscriptionOptions(...), callback,
+context=...)` supports core list/resource changes and modern task IDs. It validates
+the first acknowledgement and accepted subset. `events_list`, `events_poll`,
+`events_stream` and `events_watch_poll` implement the official Events Beta
+`io.modelcontextprotocol/events` poll and push modes. Webhook-only delivery is
+explicitly unsupported; no webhook receiver is advertised.
+
+Push callbacks receive `SubscriptionEvent(subscription_id, context, method,
+params)` for active/event/error/heartbeat/terminated notifications. Streams expose
+`close()` and `wait()`; they have separate acknowledgement/heartbeat deadlines,
+not the ordinary tool timeout. Closing one stream leaves others usable. Queues,
+concurrent streams and deduplication history are bounded. Deduplication is per
+logical subscription, including explicit `events_reconnect`; it is not global.
+Absent/null cursors clear the stored position. Empty polls, gaps and termination
+are observable, not silently presented as recovered history. Pollers honor
+`nextPollMs` with a configurable floor. Useful `hasMore` backlogs drain
+immediately for at most 32 consecutive re-polls before a positive delay.
+Empty/duplicate-only replies and cleared cursors take the normal delay, even
+when `hasMore` is true. Repeated or cycling opaque cursors are not treated as
+termination or errors; this bounds scheduling work without rejecting a valid
+long backlog.
+Reconnect is explicit observation-only POST, not legacy Last-Event-ID GET or an
+application replay. The SDK still owns JSON/SSE parsing and correlation.
+
+**Official Skills:** `skills_list(cursor=...)`, `skills_get(uri)`,
+`skills_read_resource(uri)` and optional `skills_directory_read(uri,cursor=...)`
+are read-only typed transport methods gated by the extension and resources
+capabilities. The Skills bundle owns manifest validation, hashes, paths, loading
+and acting-window policy. Metadata keeps the ordinary size limit. Skills resource
+responses alone support 16 MiB of raw bytes / up to 512 contents, projecting text
+as exact UTF-8/base64 `blob` without newline or Unicode normalization. Their wire
+envelope stays below 24 MB for the host's existing 48 MB pipe. Ordinary tool and
+resource result limits stay at 1 MB. SDK SSE framing has a finite 100 MiB ceiling
+to receive worst-case escaped text before projection; that is not permission to
+return a larger ordinary result. The loader enforces aggregate skill limits.
+
+### Native host integration
+
+Before initialization, a host may register `mcp.interactions` as an
+`InteractionHandlers` object or a synchronous `factory(server_name)` returning one.
+Normal native tool/resource/prompt calls then drive those explicit callbacks
+within a whole-interaction deadline. Deferred input raises `InputRequired` with
+its typed `pending`, available for explicit resume.
+
+Mount registers `mcp.skills_clients` using the existing connected native clients;
+it preserves an already-installed `mcp.skills_policy`. `source_binding` and
+`observed_skill(uri)` expose opaque current source identity and exact observed
+manifest data for the host to validate with the shared Skills parser. They grant
+no consent. `observed_skill_versions(uri)` retains bounded historical manifests
+under the same source identity, solely to identify old skill text still in context
+and obtain reconsent; it is not proof that an old manifest is currently listed.
+The optional dynamically looked-up `mcp.skills_resource_guard` is
+async `(server, uri) -> synchronous_recheck | None`, evaluated at actual resource
+dispatch. The returned recheck runs immediately before send.
+
+The Skills bundle's shared policy and the owning CLI/Unified adapter must enforce
+concrete tool execution, future mounts and context-inheriting children. Registering
+an advisory hook alone is not enforcement. Without such host integration the
+module refuses skill activation before the body is delivered, while ordinary
+safe reads and unrelated calls remain available. Cleanup restores capabilities
+only when they still belong to this mount.
+
+Discovery is capability-aware, bounded and paginated (including empty cursors).
+Catalogs are connection-local; page `ttlMs` hints, including zero, are honored.
+Notifications invalidate catalogs. Expired catalogs are refreshed and compared
+as a whole before an operation: unchanged definitions continue, changed definitions
+require fresh host review. Native adapters automatically recover unchanged
+notifications; changed mounted definitions require remounting the native module.
+
+`schema.validate(schema, value)` uses JSON Schema 2020-12 by default, recognizes
+declared supported dialects, refuses network/filesystem reference retrieval, and
+bounds size, depth and validation time in a disposable subprocess. This has a
+measurable process-start cost; it is not a sandbox or a custom schema engine.
+The worker uses the current Python interpreter, `-I` and an absolute trusted
+package script, with JSON through pipes. It does not rerun the host's entry point,
+require a host main guard, use fork, keep a worker pool, or expose values in
+command-line arguments. Both wheel and sdist include the helper. Exact empty
+`{}` schemas skip the worker only after input size/depth/node checks; other
+schemas always use `jsonschema`.
+
+The default three-second deadline starts before bounded input checks and includes
+thread scheduling, interpreter startup, input transfer and validation. Timeout or
+cancellation kills and reaps the owned validator; repeated cancellation waits for
+cleanup. Cleanup allows a further bounded process/pipe join. This is not a hard
+real-time guarantee: Python cannot preempt an OS process-creation call or a stalled
+kernel. Validation failures, including after an operation returned, never trigger
+an automatic operation replay.
+
+One paired **installed-wheel** Linux ARM64/Python 3.13 run (10 raw samples each,
+local inert MCP peer, same interpreter/dependencies) measured these medians:
+
+| Path | Previous multiprocessing worker | Isolated one-shot worker |
+|---|---:|---:|
+| Small schema validation | 259 ms | 48 ms |
+| 750-property schema | 327 ms | 115 ms |
+| MCP call, input validation only | 246 ms | 59 ms |
+| MCP call, input and output validation | 535 ms | 114 ms |
+| Native Core wrapper, input and output | 532 ms | 114 ms |
+
+This fixes host-entry-point import overhead; it does not eliminate validation
+cost. The earlier minimal `python -c` probe measured 103 ms per previous-worker
+check, while a source-tree MCP/Core benchmark measured 566 ms per check and
+1.15 seconds per two-validation call. Different host-import conditions are not
+interchangeable baselines. Pathological regex remains bounded, not optimized.
+Repeatable raw measurements: `python -m tests.benchmark_validation --samples 10`.
+
+Normal installed/bundled CPython is the supported execution model. An application
+using `payload/python/python.exe` is not automatically a frozen executable.
+Dependencies must be installed in that interpreter's environment (normally a
+virtual environment or bundled site-packages). Isolated mode deliberately excludes
+user-site-only and `PYTHONPATH`-only dependencies; missing worker dependencies
+produce an actionable error rather than importing ambient directories.
+`sys.frozen` executables fail explicitly before worker launch; use a normal Python
+installation rather than relaunching an app executable as Python. Actual frozen
+app support and Windows behavior are not established by Linux tests.
+
+The `MCP installed Windows portability` workflow is restricted to the explicitly
+reviewed `mcp/ci-portability-ccfc` test branch or an exact-candidate manual dispatch,
+and has no publication step. It runs
+`python tests/run_installed_portability.py --require-windows --output DIR` to check
+noneditable wheels outside source, both Windows event-loop policies, repeated
+cancellation/no-orphan cases and paired raw costs. Tests use only local MCP fixtures.
+The harness retains resolved build/runtime versions, installed source hashes,
+raw costs, JUnit counts and partial timeout output. Mandatory real-server,
+typed-image, cancellation and no-replay cases must run without skips. Windows
+commands enter an owned Job Object before starting test work; timeout cleanup
+requires zero active job members. POSIX harness cleanup kills the owned process
+group, not arbitrary descendants deliberately escaping it. This is a focused
+CPython 3.13 workflow, not qualification of every supported Python release.
+
+`results.wire` preserves aliases, explicit null and extension metadata.
+`results.bounded_result` rejects oversized aggregate results rather than truncating
+JSON into a misleading value. Native images use Core typed content, with digest/index
+references instead of base64 in model text. Audio is bounded raw MCP data, not
+claimed native model audio support.
+
+`oauth.create_oauth_provider` delegates discovery, PKCE, issuer/resource checks and
+refresh to the SDK through injected storage and redirect/callback handlers.
+Configure CIMD or an issuer-bound pre-registered client. New dynamic registration
+is refused before dispatch; existing stored client/token records are retained.
+`snapshot_oauth_state` / `restore_oauth_state` preserve acquired expiry and discovered
+authorization endpoints. Secure storage, explicit login and browser UI remain
+host responsibilities.
+
+This is **not full protocol/extension conformance**. Tasks, generic MRTR input
+interaction and skills-distribution extensions are not implemented here.
+Unsupported interactive tool results fail explicitly without replay.
 
 ---
 

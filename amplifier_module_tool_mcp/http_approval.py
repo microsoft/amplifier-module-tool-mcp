@@ -7,27 +7,33 @@ survives the SDK's task boundary, but never the original call's cancellation.
 There is no durable policy or automatic retry here.
 """
 
+import asyncio
 import importlib
 import json
+from collections import OrderedDict
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-
-from pydantic import RootModel
 
 from .approval_binding import digest, request_digest, require_current
 
 _CALL = ContextVar("mcp_http_approval_call", default=None)
 _REQUEST_APPROVAL = "amplifier.mcp.approval_send"
+# JSON-RPC implementation-defined server error, outside MCP's reserved
+# -32020..-32099 range and SDK transport codes -32000/-32001. The synthetic
+# HTTP response additionally records local origin in its extensions.
+LOCAL_APPROVAL_REFUSED = -32010
 
 
 class HTTPApprovalRefused(ValueError):
     """This individual HTTP send was refused locally before transport dispatch."""
 
 
-def _wire(request):
+def _wire(request, *, authenticated=True):
     headers = {}
     for key, value in request.headers.raw:
+        if not authenticated and key.decode("latin1").lower() in ("authorization", "cookie"):
+            continue
         # Header names are case-insensitive; duplicate value order can affect
         # authorization and must not be sorted away.
         headers.setdefault(key.decode("latin1").lower(), []).append(
@@ -71,9 +77,13 @@ class _Call:
     tool: str
     arguments: str
     approval: object
+    before_send: object = None
     active: bool = True
     queued: bool = False
     request_ids: set = field(default_factory=set)
+    method: str = "tools/call"
+    parameters: str | None = None
+    continuation: bool = False
 
 
 class HTTPApprovalGuard:
@@ -85,6 +95,10 @@ class HTTPApprovalGuard:
         self.configuration = digest(client._approval_configuration())
         self.session = None
         self.pending = {}
+        # Only queued ordinary SDK requests may bypass explicit-call binding.
+        # A withdrawn explicit request never becomes an ordinary request. This
+        # finite registry holds IDs only; eviction refuses rather than sends.
+        self.ordinary = OrderedDict()
         self.hook = self.before_send
         self.transport = AuthorizedHTTPClient(http, self)
         # This HTTP client is private to this connection. Keep existing SDK
@@ -94,6 +108,11 @@ class HTTPApprovalGuard:
     def _session_id(self):
         get_id = getattr(self.client, "_get_session_id", None)
         return get_id() if get_id is not None else None
+
+    def authorization_state(self):
+        request = self.http.build_request("POST", self.client.url, json={})
+        return digest([request.headers.get("authorization"), request.headers.get("cookie"),
+                       type(self.http.auth).__qualname__ if self.http.auth is not None else None])
 
     def describe(self):
         client = self.client
@@ -131,10 +150,11 @@ class HTTPApprovalGuard:
         }
 
     @contextmanager
-    def call(self, tool, arguments, approval):
+    def call(self, tool, arguments, approval, *, before_send=None, continuation=False):
         call = _Call(
-            self, self.client.session, tool, request_digest(arguments), approval
+            self, self.client.session, tool, request_digest(arguments), approval, before_send
         )
+        call.continuation = continuation
         token = _CALL.set(call)
         try:
             yield
@@ -142,9 +162,32 @@ class HTTPApprovalGuard:
             call.active = False
             for request_id in call.request_ids:
                 self.pending.pop(request_id, None)
+            call.before_send = None
+            _CALL.reset(token)
+
+    @contextmanager
+    def request(self, request, *, before_send):
+        """Bind new extension/read RPCs across the SDK's HTTP worker boundary."""
+        payload = request.model_dump(by_alias=True, mode="json", exclude_none=True)
+        params = {k: v for k, v in (payload.get("params") or {}).items() if k != "_meta"}
+        call = _Call(self, self.client.session, "", "", None, before_send,
+                     method=payload["method"], parameters=digest(params))
+        token = _CALL.set(call)
+        try:
+            yield
+        finally:
+            call.active = False
+            for request_id in call.request_ids:
+                self.pending.pop(request_id, None)
+            call.before_send = None
             _CALL.reset(token)
 
     def _check(self, call):
+        if call.before_send is not None:
+            try:
+                call.before_send()
+            except (Exception, asyncio.CancelledError):
+                raise HTTPApprovalRefused("The HTTP dispatch guard refused this send") from None
         if call.approval is not None:
             try:
                 require_current(call.approval)
@@ -178,18 +221,15 @@ class HTTPApprovalGuard:
                 )
 
     def queued(self, message):
-        # SDK 1.x serializes its JSONRPCMessage RootModel with exclude_none;
-        # 2.x serializes concrete RPC models with exclude_unset. Bind the
-        # actual supported serializer, including explicit null arguments.
-        flags = (
-            {"exclude_none": True}
-            if isinstance(message.message, RootModel)
-            else {"exclude_unset": True}
-        )
-        payload = message.message.model_dump(by_alias=True, mode="json", **flags)
-        if payload.get("method") != "tools/call":
-            return
+        payload = message.message.model_dump(by_alias=True, mode="json", exclude_unset=True)
+        if "id" not in payload:
+            return  # SDK cancellation notifications are not a second invocation.
         call = _CALL.get()
+        if payload.get("method") != "tools/call" and call is None:
+            self.ordinary[payload["id"]] = None
+            if len(self.ordinary) > 4096:
+                self.ordinary.popitem(last=False)
+            return
         if call is None or call.guard is not self:
             raise ValueError("HTTP tool request has no current invocation")
         self._check(call)
@@ -199,17 +239,20 @@ class HTTPApprovalGuard:
             type(request_id) not in (int, str)
             or request_id in self.pending
             or call.queued
-            or params.get("name") != call.tool
-            or request_digest(params.get("arguments")) != call.arguments
+            or payload.get("method") != call.method
+            or (call.parameters is not None and digest({k: v for k, v in params.items() if k != "_meta"}) != call.parameters)
+            or (call.parameters is None and (params.get("name") != call.tool
+                or request_digest(params.get("arguments")) != call.arguments))
         ):
             raise ValueError("The queued HTTP tool request changed")
         expected = None
-        if call.approval is not None:
+        if call.approval is not None or call.parameters is not None or call.continuation:
             # No continuation/resumption or new authority can be smuggled into
             # the exact fresh call this API exposes.
-            if (
+            if call.method == "tools/call" and (
                 any(
-                    k not in ("name", "arguments", "_meta") and v is not None
+                    k not in (("name", "arguments", "_meta", "inputResponses", "requestState")
+                              if call.continuation else ("name", "arguments", "_meta")) and v is not None
                     for k, v in params.items()
                 )
                 or type(params.get("_meta", {})) is not dict
@@ -247,7 +290,7 @@ class HTTPApprovalGuard:
             expected = _wire(
                 self.http.build_request(
                     "POST", self.client.url, json=payload, headers=headers
-                )
+                ), authenticated=call.approval is not None
             )
         call.queued = True
         call.request_ids.add(request_id)
@@ -278,12 +321,15 @@ class HTTPApprovalGuard:
         payload = json.loads(request.content)
         if not isinstance(payload, dict):
             return
+        if "id" not in payload:
+            return
         entry = self.pending.get(payload.get("id"))
         if entry is None:
-            if payload.get("method") != "tools/call":
+            if payload.get("id") in self.ordinary:
+                self.ordinary.pop(payload["id"])
                 return
             raise HTTPApprovalRefused(
-                "HTTP tool request was withdrawn or never registered"
+                "HTTP request was withdrawn or never registered"
             )
         call, _, _ = entry
         self._check(call)
@@ -300,17 +346,45 @@ class HTTPApprovalGuard:
     async def before_send(self, request):
         # HTTPX calls request hooks after auth, on each actual send. There is no
         # await between this check and returning to its transport dispatch.
+        observer = getattr(self.client, "_observe_authorization", None)
+        if observer is not None:
+            await observer(request)
         entry = self._entry(request, tagged_only=True)
+        credentials = digest([request.headers.get("authorization"), request.headers.get("cookie")])
+        defaults = self.authorization_state()
+        # Shared resource permission is host supplied and evaluated at the real
+        # send, not cached at connection startup. All reads use this boundary.
+        authorize = getattr(self.client, "_resource_dispatch", None)
+        if authorize is not None and request.method == "POST":
+            from mcp import types
+            try:
+                payload = json.loads(request.content)
+            except (ValueError, UnicodeError):
+                payload = None  # Auth token requests may be opaque, not MCP.
+            if isinstance(payload, dict) and payload.get("method") in ("resources/read", "resources/directory/read"):
+                try:
+                    await authorize(types.JSONRPCRequest.model_validate(payload))
+                except (Exception, asyncio.CancelledError):
+                    raise HTTPApprovalRefused("Resource permission refused before dispatch") from None
+                entry = self._entry(request, tagged_only=True)
+                if digest([request.headers.get("authorization"), request.headers.get("cookie")]) != credentials:
+                    raise HTTPApprovalRefused("Resource credentials changed during authorization")
+                if self.authorization_state() != defaults:
+                    raise HTTPApprovalRefused("Resource authorization defaults changed during permission check")
         if entry is None:
             return
         call, expected, sent = entry
+        if call.parameters is not None:
+            if sent:
+                raise HTTPApprovalRefused("The explicit MCP request was already sent")
+            entry[2] = True
         if expected is not None:
             if sent:
                 # A redirect may carry a streaming or empty replacement body.
                 # No second send is authorized, so refuse before reading it.
                 raise HTTPApprovalRefused("The approved HTTP request was already sent")
             try:
-                wire = _wire(request)
+                wire = _wire(request, authenticated=call.approval is not None)
             except (ValueError, UnicodeError) as error:
                 raise HTTPApprovalRefused(
                     "The approved HTTP request is no longer exact"
@@ -337,6 +411,12 @@ class AuthorizedHTTPClient:
         # SDK redirects may wrap the already-buffered JSON body in a stream.
         # Materialize that body before the checks; no authority is consumed yet.
         request_id = None
+        if (request.method == "GET" and "last-event-id" in request.headers
+                and self.guard.client.protocol_version == "2026-07-28"):
+            # Modern observation recovery is a fresh POST, not legacy SSE GET.
+            # Refuse before network even if a server supplied an SSE event ID.
+            import httpx2
+            raise httpx2.TransportError("Legacy SSE resumption is unavailable on modern MCP")
         if request.method == "POST":
             await request.aread()
             payload = json.loads(request.content)
@@ -347,6 +427,7 @@ class AuthorizedHTTPClient:
             if (
                 entry is not None
                 and entry[1] is not None
+                and entry[0].approval is not None
                 and kwargs.get("auth") is not None
             ):
                 raise HTTPApprovalRefused(
@@ -372,7 +453,9 @@ class AuthorizedHTTPClient:
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "error": {
-                        "code": -32000,
+                        # Do not collide with SDK CONNECTION_CLOSED (-32000):
+                        # local refusal affects this invocation, not the session.
+                        "code": LOCAL_APPROVAL_REFUSED,
                         "message": "HTTP approval refused before this send.",
                     },
                 },
