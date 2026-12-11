@@ -89,6 +89,107 @@ async def test_task_completion_uses_original_contract(monkeypatch):
         assert (await c._apply_task(record, raw)).status == "completed"
 
 
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_task_capacity_reserved_before_send_and_expiry_reclaims_it(monkeypatch, transport):
+    async with connected(monkeypatch, transport) as (c, _):
+        task = (await c.invoke_tool("task", {}, context="task", task=True)).task
+        original = c._tasks[task.handle_id]
+        # Fill the bounded owner with synthetic still-live records, not 127
+        # redundant remote effects. The attempted overflow uses real SDK I/O.
+        for i in range(127):
+            handle = replace(task, handle_id=f"retained-{i}", task_id=f"remote-{i}")
+            c._tasks[handle.handle_id] = replace(original, handle=handle, lock=asyncio.Lock())
+        calls = len([r for r in await captured(c) if r["method"] == "tools/call" and r["params"]["name"] == "task"])
+        with pytest.raises(ValueError, match="before dispatch"):
+            await c.invoke_tool("task", {}, context="task", task=True)
+        assert len([r for r in await captured(c) if r["method"] == "tools/call" and r["params"]["name"] == "task"]) == calls
+        c._tasks["retained-0"].handle = replace(c._tasks["retained-0"].handle, expires_at=0)
+        assert len(c.known_tasks(context="task")) == 127
+        current = await c.invoke_tool("task", {}, context="task", task=True)
+        assert current.kind == "task" and not c._task_reservations
+        assert len(c._tasks) == 128
+        # A known terminal receipt is replaceable capacity, never live eviction.
+        c._tasks["retained-1"].handle = replace(c._tasks["retained-1"].handle, status="completed")
+        assert (await c.invoke_tool("task", {}, context="task", task=True)).kind == "task"
+        assert "retained-1" not in c._tasks and len(c._tasks) == 128
+
+
+async def test_task_reservations_cover_concurrent_and_pending_rounds(monkeypatch):
+    async with connected(monkeypatch, "http") as (c, _):
+        c._task_reservations.update(f"held-{i}" for i in range(127))
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def before(*_):
+            entered.set()
+            await release.wait()
+        c.before_request = before
+        first = asyncio.create_task(c.invoke_tool("task", {}, context="one", task=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert len(c._task_reservations) == 128
+            with pytest.raises(ValueError, match="before dispatch"):
+                await c.invoke_tool("task", {}, context="two", task=True)
+        finally:
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            c.before_request = None
+        assert len(c._task_reservations) == 127
+        c._task_reservations.clear()
+        pending = await c.invoke_tool("form", {}, context="three", task=True, handlers=InteractionHandlers(form=defer))
+        assert pending.kind == "input_required" and len(c._task_reservations) == 1
+        c.abandon(pending.pending.continuation_id, context="three")
+        assert not c._task_reservations
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_invocation_dispatch_observation_distinguishes_local_refusal(monkeypatch, transport):
+    from amplifier_module_tool_mcp.interaction import DispatchStatus
+    from amplifier_module_tool_mcp.schema import SchemaValidationError
+    async with connected(monkeypatch, transport) as (c, _):
+        c._tools["echo"]["inputSchema"] = {"type": "object", "required": ["needed"]}
+        refused = DispatchStatus()
+        with pytest.raises(SchemaValidationError):
+            await c.invoke_tool("echo", {"private": "do not disclose"}, context="bad", dispatch_status=refused)
+        assert refused.started is False
+        assert not [r for r in await captured(c) if r["method"] == "tools/call" and r["params"]["name"] == "echo"]
+        c._tools["echo"]["inputSchema"] = {"type": "object"}
+        sent = DispatchStatus()
+        assert (await c.invoke_tool("echo", {}, context="good", dispatch_status=sent)).kind == "complete"
+        assert sent.started is True
+        # A post-dispatch output validation failure must not say not_sent.
+        c._tools["echo"]["outputSchema"] = {"type": "object", "required": ["unavailable"]}
+        failed = DispatchStatus()
+        with pytest.raises(ValueError):
+            await c.invoke_tool("echo", {}, context="output", dispatch_status=failed)
+        assert failed.started is True
+
+
+@pytest.mark.parametrize("transport", ["stdio", "http"])
+async def test_host_verified_task_namespace_allows_explicit_recovery_not_live_replay(monkeypatch, transport):
+    async with connected(monkeypatch, transport) as (c, _):
+        namespace = ["host-attested-A"]
+        monkeypatch.setattr(type(c), "durable_source_binding", property(lambda _: namespace[0]))
+        task = (await c.invoke_tool("task", {}, context="task", task=True)).task
+        saved = c.export_task(task.handle_id, context="task")
+        if transport == "http":
+            # Match the actual observed header state: an invented context alone
+            # must (correctly) fail the final HTTP guard on the next request.
+            http = c._approval_http.http
+            http.headers["Authorization"] = "Bearer synthetic-refreshed-A"
+            await c._observe_authorization(http.build_request("POST", c.url, json={}))
+        else:
+            c._authorization_context = "refreshed-token-A"
+        with pytest.raises(StaleContinuation):
+            await c.task_get(task.handle_id, context="task")
+        restored = c.restore_task(saved, context="task")
+        assert restored.handle_id == task.handle_id
+        await c.task_get(restored.handle_id, context="task")
+        sent = await captured(c)
+        assert len([r for r in sent if r["method"] == "tools/call" and r["params"]["name"] == "task"]) == 1
+        assert len([r for r in sent if r["method"] == "tasks/get"]) == 1
+        namespace[0] = "host-attested-B"
+        with pytest.raises(StaleContinuation):
+            c.restore_task(saved, context="task")
+
 async def test_events_reconnect_preserves_dedup_identity_guard(monkeypatch):
     async with connected(monkeypatch, "http") as (c, _):
         await c.events_list()

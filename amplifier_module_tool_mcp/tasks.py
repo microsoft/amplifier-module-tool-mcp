@@ -158,6 +158,36 @@ def expiration(task):
 
 
 class TasksConnection:
+    def _prune_tasks(self):
+        # Local retention only: never cancel or restart server-owned work.
+        now = time.time()
+        for key, record in list(self._tasks.items()):
+            if (record.handle.expires_at is not None and record.handle.expires_at <= now
+                    and not record.lock.locked()):
+                del self._tasks[key]
+        terminal = [key for key, record in self._tasks.items()
+                    if record.handle.status in TERMINAL and not record.lock.locked()]
+        for key in terminal[:-32]:
+            del self._tasks[key]
+
+    def _task_capacity(self):
+        self._prune_continuations()
+        self._prune_tasks()
+        # Retain bounded final readback, but retire the oldest terminal records
+        # when active/pending invocations need space. Never evict live work.
+        for key, record in list(self._tasks.items()):
+            if len(self._tasks) + len(self._task_reservations) < 128:
+                break
+            if record.handle.status in TERMINAL and not record.lock.locked():
+                del self._tasks[key]
+        if len(self._tasks) + len(self._task_reservations) >= 128:
+            raise ValueError("MCP task handle limit reached before dispatch")
+
+    def _reserve_task(self, invocation):
+        if invocation.task_requested and invocation.invocation_id not in self._task_reservations:
+            self._task_capacity()
+            self._task_reservations.add(invocation.invocation_id)
+
     @property
     def tasks_supported(self):
         caps = wire(self.client.server_capabilities) if self.client else {}
@@ -169,14 +199,14 @@ class TasksConnection:
         if not invocation.task_requested or not self.tasks_supported:
             raise UnsupportedExtension("Unrequested or unsupported task result")
         task = CreateTaskResult.model_validate(raw)
-        if len(self._tasks) >= 128:
-            raise ValueError("MCP task handle limit reached")
-        namespace = invocation.binding
-        if any(t.binding == namespace and t.handle.task_id == task.task_id for t in self._tasks.values()):
+        if invocation.invocation_id not in self._task_reservations:
+            raise ValueError("MCP task result has no reserved handle capacity")
+        namespace = self.durable_source_binding
+        if any(t.handle.namespace == namespace and t.handle.task_id == task.task_id for t in self._tasks.values()):
             raise ValueError("Server reused an existing task identifier")
         handle = TaskHandle(uuid.uuid4().hex, invocation.context, task.task_id, namespace,
                             1, task.status, expiration(task), task.poll_interval_ms)
-        self._tasks[handle.handle_id] = _Task(handle, invocation, namespace)
+        self._tasks[handle.handle_id] = _Task(handle, invocation, invocation.binding)
         return InvocationResult("task", invocation.invocation_id, invocation.context,
                                 invocation.revision, task=handle)
 
@@ -289,14 +319,16 @@ class TasksConnection:
 
     def known_tasks(self, *, context):
         checked_context(context)
+        self._prune_tasks()
         binding = self.source_binding
         return [copy.deepcopy(t.handle) for t in self._tasks.values()
-                if t.handle.context == context and t.binding == binding]
+                if t.handle.context == context and t.binding == binding
+                and (t.handle.expires_at is None or t.handle.expires_at > time.time())]
 
     def export_task(self, handle_id, *, context):
         """Host-owned private persistence; no credentials or global task enumeration."""
         record = self._task(handle_id, context)
-        return {"version": 1, "namespace": record.binding, "context": context,
+        return {"version": 1, "namespace": record.handle.namespace, "context": context,
                 "taskId": record.handle.task_id, "expiresAt": record.handle.expires_at,
                 "status": record.handle.status, "tool": record.invocation.args[0],
                 "arguments": copy.deepcopy(record.invocation.args[1]),
@@ -310,7 +342,7 @@ class TasksConnection:
         from .interaction import Invocation, InteractionHandlers
         from dataclasses import replace
         saved = bounded_result(saved, self.max_result_bytes)
-        if (saved.get("version") != 1 or saved.get("namespace") != self._interaction_binding()
+        if (saved.get("version") != 1 or saved.get("namespace") != self.durable_source_binding
                 or saved.get("context") != checked_context(context)):
             raise StaleContinuation("Persisted task identity changed")
         if saved.get("expiresAt") is not None and saved["expiresAt"] <= time.time():
@@ -318,18 +350,22 @@ class TasksConnection:
         if not self.tasks_supported:
             raise UnsupportedExtension("Modern Tasks not supported")
         for record in self._tasks.values():
-            if record.binding == saved["namespace"] and record.handle.task_id == saved["taskId"]:
+            if record.handle.namespace == saved["namespace"] and record.handle.task_id == saved["taskId"]:
                 if (record.handle.context != context or record.invocation.args !=
                         (saved["tool"], saved["arguments"]) or
                         record.invocation.tool_definition != saved.get("toolDefinition")):
                     raise StaleContinuation("Persisted task contract changed")
+                if record.lock.locked():
+                    raise StaleContinuation("Task recovery must wait for its current operation to settle")
                 record.submitted.update(saved.get("submitted", []))
+                # Explicit recovery rebinds only the retained task read/control
+                # handle. It never revives an old tool invocation/continuation.
+                record.binding = self._interaction_binding()
                 record.handle = replace(record.handle,
                     cancellation_requested=record.handle.cancellation_requested or saved.get("cancellationRequested", False),
                     outcome_unknown=record.handle.outcome_unknown or saved.get("outcomeUnknown", False))
                 return copy.deepcopy(record.handle)
-        if len(self._tasks) >= 128:
-            raise ValueError("MCP task handle limit reached")
+        self._task_capacity()
         if not isinstance(saved.get("toolDefinition"), dict):
             raise ValueError("Persisted task omitted its original tool contract")
         invocation = Invocation("call_tool", (saved["tool"], saved["arguments"]), context,
@@ -340,6 +376,6 @@ class TasksConnection:
                             saved["status"], saved["expiresAt"], None,
                             cancellation_requested=saved.get("cancellationRequested", False),
                             outcome_unknown=True)
-        self._tasks[handle.handle_id] = _Task(handle, invocation, saved["namespace"],
+        self._tasks[handle.handle_id] = _Task(handle, invocation, self._interaction_binding(),
                                              submitted=set(saved.get("submitted", [])))
         return handle

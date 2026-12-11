@@ -208,6 +208,11 @@ the typed transport adapter, not by mutating shared SDK session state. An option
 Late, duplicate or decreasing progress is ignored; progress never renews the
 deadline or proves completion. Per-invocation cancellation leaves unrelated
 requests usable. Lost outcomes are never automatically replayed.
+Hosts may pass a fresh `DispatchStatus` to an initial invocation. Its `started`
+flag becomes true immediately before handing the request to the SDK. A false
+flag proves that this invocation was not handed off, not absence of separate
+discovery/authentication traffic. A true flag is not a delivery acknowledgement;
+transport refusals and lost responses still require conservative handling.
 
 **Tasks (`io.modelcontextprotocol/tasks`, published 2026-07-28):**
 `invoke_tool(..., task=True)` accepts either synchronous completion or a flat
@@ -227,6 +232,16 @@ recover by reading the existing task, never starting the original tool again.
 Hosts should honor the current `poll_interval_ms` when scheduling reads.
 `known_tasks` lists local handles only; legacy `tasks/list` and `tasks/result`
 are not used. Task progress is status/statusMessage, not core call progress.
+The 128-slot owner reserves capacity before task-augmented invocation, including
+pending input rounds. Expired handles are pruned; at most 32 terminal receipts
+are retained, and terminal receipts may yield space to active work. Pruning
+changes local retention only, never remote execution. Hosts must not replace a
+completed result with a persistence error or replay expired tasks.
+The default durable namespace retains exact configuration/authorization/environment
+identity. A trusted host may override `durable_source_binding` only when it has
+authenticated account attestation; this affects explicit task recovery, never
+live invocation/continuation/transport fences. Without that proof, changed
+credentials or stdio environment still refuse old task recovery.
 
 **Subscriptions and Events:** `subscribe(SubscriptionOptions(...), callback,
 context=...)` supports core list/resource changes and modern task IDs. It validates

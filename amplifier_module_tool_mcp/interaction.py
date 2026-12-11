@@ -83,6 +83,17 @@ class InvocationResult:
 
 
 @dataclass
+class DispatchStatus:
+    """Host-owned observation of handoff, not a server acknowledgement.
+
+    False means this invocation was never handed to SDK send_request. True
+    deliberately remains conservative when transport dispatch itself refuses.
+    It says nothing about separate discovery/authentication traffic.
+    """
+    started: bool = False
+
+
+@dataclass
 class Invocation:
     method: str
     args: tuple
@@ -99,6 +110,7 @@ class Invocation:
     last_progress: float | None = None
     progress_tasks: set = field(default_factory=set)
     request_state: str | None = None
+    dispatch_status: DispatchStatus = field(default_factory=DispatchStatus)
     pending: PendingInput | None = None
     tool_definition: dict | None = None
 
@@ -164,6 +176,15 @@ async def validate_input(schema, content):
 class InteractionConnection:
     """Mixin over the single Connection session; continuations never auto-send."""
 
+    @property
+    def durable_source_binding(self):
+        """Default fail-closed persistence identity, never a dispatch guard.
+
+        A host with authenticated principal attestation may override this for
+        durable task recovery. Live invocation/transport fences stay separate.
+        """
+        return self._interaction_binding()
+
     def _interaction_binding(self):
         from .approval_binding import digest
         return digest([self._approval_configuration(), self._authorization_context,
@@ -178,10 +199,10 @@ class InteractionConnection:
             raise StaleContinuation("MCP continuation connection or owner changed")
 
     async def invoke_tool(self, name, arguments, *, context, handlers=None, progress=None,
-                          task=False, timeout=60, dispatch_guard=None):
+                          task=False, timeout=60, dispatch_guard=None, dispatch_status=None):
         return await self.invoke("call_tool", name, arguments, context=context,
                                  handlers=handlers, progress=progress, task=task,
-                                 timeout=timeout, dispatch_guard=dispatch_guard)
+                                 timeout=timeout, dispatch_guard=dispatch_guard, dispatch_status=dispatch_status)
 
     async def invoke_resource(self, uri, **options):
         return await self.invoke("read_resource", uri, **options)
@@ -190,7 +211,9 @@ class InteractionConnection:
         return await self.invoke("get_prompt", name, arguments or {}, **options)
 
     async def invoke(self, method, *args, context, handlers=None, progress=None,
-                     task=False, timeout=60, dispatch_guard=None):
+                     task=False, timeout=60, dispatch_guard=None, dispatch_status=None):
+        if dispatch_status is not None and (type(dispatch_status) is not DispatchStatus or dispatch_status.started):
+            raise ValueError("Use a fresh DispatchStatus for each invocation")
         if method not in ("call_tool", "get_prompt", "read_resource"):
             raise ValueError("Interactive invocation supports tools, prompts and resources only")
         if task and method != "call_tool":
@@ -210,12 +233,16 @@ class InteractionConnection:
         bounded_result(args, self.max_result_bytes)
         invocation = Invocation(method, copy.deepcopy(args), context, handlers, self.session,
                                 self._interaction_binding(), self.catalog_epoch, progress, task)
+        if dispatch_status is not None:
+            invocation.dispatch_status = dispatch_status
+        self._reserve_task(invocation)
         return await self._interaction_round(invocation, None, timeout, dispatch_guard)
 
     def _prune_continuations(self):
         for key, invocation in list(self._continuations.items()):
             if invocation.pending.expires_at <= time.time():
                 del self._continuations[key]
+                self._task_reservations.discard(invocation.invocation_id)
 
     def _pending_invocation(self, continuation_id, context):
         self._prune_continuations()
@@ -236,14 +263,16 @@ class InteractionConnection:
         # Validation can yield. Compare again before the one atomic consume.
         if self._pending_invocation(continuation_id, context) is not invocation:
             raise StaleContinuation("MCP continuation changed")
+        self._reserve_task(invocation)
         del self._continuations[continuation_id]
         invocation.pending = None
         return await self._interaction_round(invocation, responses, timeout, dispatch_guard)
 
     def abandon(self, continuation_id, *, context):
         """Forget local input, without claiming server cancellation or rollback."""
-        self._pending_invocation(continuation_id, context)
+        invocation = self._pending_invocation(continuation_id, context)
         del self._continuations[continuation_id]
+        self._task_reservations.discard(invocation.invocation_id)
 
     async def resolve_inputs(self, pending, *, context):
         """Explicit host callback evaluation only. Does not resume or open URLs."""
@@ -264,7 +293,6 @@ class InteractionConnection:
         return validated
 
     async def _interaction_round(self, invocation, responses, timeout, guard):
-        self._check_invocation(invocation, invocation.context)
         def current():
             self._check_invocation(invocation, invocation.context)
             if guard:
@@ -295,6 +323,7 @@ class InteractionConnection:
                 invocation.progress_tasks.discard(callback_task)
 
         try:
+            self._check_invocation(invocation, invocation.context)
             async with asyncio.timeout(timeout):
                 result = await self._invoke(invocation.method, invocation.args,
                                             {"_invocation": invocation, "input_responses": responses,
@@ -314,6 +343,8 @@ class InteractionConnection:
             return InvocationResult("complete", invocation.invocation_id, invocation.context,
                                     invocation.revision, result=result)
         finally:
+            if invocation.pending is None:
+                self._task_reservations.discard(invocation.invocation_id)
             invocation.active = False
             self._interactive_active.pop(invocation.invocation_id, None)
             # Scheduled progress cannot leak into later rounds or outlive done.

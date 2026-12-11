@@ -195,6 +195,7 @@ class Connection(InteractionConnection, SkillsConnection, TasksConnection, Subsc
         self.resource_guard = resource_guard
         self._continuations, self._interactive_active = {}, {}
         self._tasks = {}
+        self._task_reservations = set()
         self._stream_routes = {}
         self._owned_routes = set()
         self._events_catalog, self._event_pollers = {}, set()
@@ -536,6 +537,8 @@ class Connection(InteractionConnection, SkillsConnection, TasksConnection, Subsc
                 # validates protocol shape, without Client.call_tool's relist/resend
                 # or session.call_tool's unbounded output-schema validation.
                 with scope:
+                    if invocation:
+                        invocation.dispatch_status.started = True
                     result = await client.session.send_request(
                         types.CallToolRequest(params=types.CallToolRequestParams(
                             name=name, arguments=arguments, _meta=kwargs.get("meta"),
@@ -573,6 +576,7 @@ class Connection(InteractionConnection, SkillsConnection, TasksConnection, Subsc
                 scope = (self._approval_http.request(request, before_send=lambda: self._check_dispatch(client, epoch, guard))
                          if self._approval_http else nullcontext())
                 with scope:
+                    invocation.dispatch_status.started = True
                     result = await client.session.send_request(
                         request, adapter, progress_callback=kwargs.get("progress_callback"))
                 if isinstance(result, types.InputRequiredResult):
@@ -696,6 +700,7 @@ class Connection(InteractionConnection, SkillsConnection, TasksConnection, Subsc
             t.cancel()
         if active:
             await asyncio.gather(*active, return_exceptions=True)
+        self._task_reservations.clear()
         if not self.task.done():
             self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
