@@ -330,7 +330,12 @@ class Connection(InteractionConnection, SkillsConnection, TasksConnection, Subsc
                 # SDK's small platform allowlist preserves executable lookup and
                 # HOME while excluding unrelated ambient tokens/secrets.
                 env = (dict(os.environ) if self.inherit_environment
-                       else get_default_environment()) | self.secrets
+                       else get_default_environment())
+                # Keep the host's immutable-runtime policy without inheriting
+                # unrelated credentials. Explicit configuration still wins.
+                if "PYTHONDONTWRITEBYTECODE" in os.environ:
+                    env["PYTHONDONTWRITEBYTECODE"] = os.environ["PYTHONDONTWRITEBYTECODE"]
+                env |= self.secrets
                 self._effective_environment = env
                 self._opened_cwd = self.config.get("cwd") or os.getcwd()
                 errlog = stack.enter_context(open(os.devnull, "w"))

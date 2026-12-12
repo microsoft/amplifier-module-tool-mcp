@@ -90,7 +90,7 @@ def _validate_bounded(payload, deadline, cancelled):
     errors = []
     try:
         process = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).with_name("_schema_worker.py"))],
+            [sys.executable, "-I", "-B", str(Path(__file__).with_name("_schema_worker.py"))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             # Avoid a console flash for Windows GUI hosts using normal Python.
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
