@@ -53,6 +53,45 @@ async def test_cwd_minimal_environment_paginated_tools(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_policy, configured_policy, writes_cache", [
+    ("1", None, False),
+    (None, None, True),
+    ("1", "", True),
+    (None, "1", False),
+])
+async def test_filtered_environment_preserves_bytecode_policy(
+        tmp_path, monkeypatch, parent_policy, configured_policy, writes_cache):
+    peer = Path(__file__).parent / "fixtures" / "stdio_host_options.py"
+    (tmp_path / "bytecode_probe.py").write_text("value = 'imported'\n")
+    if parent_policy is None:
+        monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", parent_policy)
+    monkeypatch.setenv("MCP_TEST_LATE", "must-not-inherit")
+    env = {"MCP_TEST_SENTINEL": "explicit"}
+    if configured_policy is not None:
+        env["PYTHONDONTWRITEBYTECODE"] = configured_policy
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(tmp_path)!r}); "
+        "import bytecode_probe; sys.dont_write_bytecode = True; "
+        f"import runpy; runpy.run_path({str(peer)!r}, run_name='__main__')"
+    )
+    # No site imports; Python still honors the transport's environment policy.
+    client = MCPClient("fixture", sys.executable, ["-S", "-c", code],
+                       env=env, cwd=tmp_path, inherit_environment=False,
+                       discovery="tools", read_timeout_seconds=3)
+    try:
+        await client.connect()
+        result = await client.call_tool("report", {}, reconnect=False)
+        report = json.loads(result.content[0].text)
+        assert report["sentinel"] == "explicit" and report["late"] is None
+        assert bool(list(tmp_path.rglob("*.pyc"))) is writes_cache
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_notification_unchanged_catalog_continues_changed_schema_refused(monkeypatch):
     peer = Path(__file__).parent / "fixtures" / "shared_peer.py"
     c = MCPClient("fixture", sys.executable, ["-I", str(peer)])

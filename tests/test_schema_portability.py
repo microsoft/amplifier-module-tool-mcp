@@ -62,6 +62,27 @@ async def test_normal_validation_reaped(processes):
 
 
 @pytest.mark.asyncio
+async def test_isolated_validation_does_not_write_import_caches(tmp_path, monkeypatch, processes):
+    original_worker = Path(schema.__file__).with_name("_schema_worker.py")
+    (tmp_path / "bytecode_probe.py").write_text("value = 'imported'\n")
+    (tmp_path / "_schema_worker.py").write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(tmp_path)!r})\n"
+        "import bytecode_probe\n"
+        # Protect borrowed dependencies even when exercising the unfixed launch.
+        "sys.dont_write_bytecode = True\n"
+        "import runpy\n"
+        f"runpy.run_path({str(original_worker)!r}, run_name='__main__')\n"
+    )
+    monkeypatch.setattr(schema, "__file__", str(tmp_path / "schema.py"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    await schema.validate(SIMPLE, {"value": "valid"})
+    assert len(processes) == 1
+    assert_reaped(processes[0])
+    assert not list(tmp_path.rglob("*.pyc"))
+
+
+@pytest.mark.asyncio
 async def test_repeated_cancellation_waits_for_reaping(processes, monkeypatch):
     original = schema.subprocess.Popen
     entered_kill, release_kill = threading.Event(), threading.Event()
